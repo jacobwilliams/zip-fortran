@@ -26,6 +26,7 @@ jobs:
           pixi-version: v0.80.0
           locked: true
           cache: true
+          environments: default py
 
       - name: Test (debug, runtime checks)
         run: pixi run test
@@ -35,3 +36,6 @@ jobs:
 
       - name: Run zipf
         run: pixi run run
+
+      - name: Interoperability (Python zipfile, zlib sizes)
+        run: pixi run -e py interop

@@ -28,8 +28,9 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phases 0, 1 and 2 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Phases 0 to 3 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
+- New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed sizes match zlib's at every level.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
@@ -90,7 +91,13 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 - Names are looked up through a hash map built when the archive opens.
 
 ### 6. Writing entries
-We write the local header, stream the compressed data, then seek back and fill in the CRC and sizes. This avoids writing data descriptors (the trailing size record flagged by general-purpose bit 3). Reading still supports data descriptors, since other zip tools produce them.
+- Mode `'w'` writes to `<archive>.zip-fortran-tmp`. `close` writes the central directory and end record, then the temp file replaces the target. `close(discard=.true.)` deletes the temp file and leaves any existing archive untouched.
+- Each entry's data is streamed first, at a known offset after its local header; then the header is written in front of it with the CRC and sizes filled in. No data descriptors (general-purpose bit 3) are written. Reading still supports them, since other zip tools produce them.
+- If deflate doesn't make an entry smaller, the source is rewound and the entry is stored instead. Level 0 means method 0 (stored), not deflate's stored blocks.
+- A failed entry leaves the write position where it was, so the next entry overwrites it. Standard Fortran can't truncate a file, so if anything was written past the final end of the archive, `close` copies the good prefix to a fresh file.
+- Entries record "made by Unix", with modes 0644 for files and 0755 for directories. The UTF-8 flag is set when a name has any non-ASCII byte.
+- Names are normalized and checked with the same rules as extraction: `\` becomes `/`, `.` and empty parts are dropped, and `..`, absolute paths, drive letters and control characters are refused. Duplicate names are refused.
+- More than 65,535 entries, or any size or offset at or beyond 4 GiB, gives `ZIP_ERR_UNSUPPORTED` until ZIP64 (Phase 4).
 
 ### 7. Modifying archives
 - Edits (removing or renaming entries, extracting with removal, adding to an existing archive) are queued, then applied when the archive is closed (or when `commit()` is called).
@@ -108,7 +115,8 @@ We write the local header, stream the compressed data, then seek back and fill i
 | `zip_crc32` | Table-driven CRC-32 using slicing-by-8 |
 | `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations; codecs use these and know nothing about archives |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
-| `zip_deflate` | LZ77 with hash chains, fixed and dynamic Huffman, levels 0–9 |
+| `zip_huffman` | DEFLATE tables shared by both codecs; length-limited Huffman code construction |
+| `zip_deflate` | LZ77 with hash chains (zlib's level table, greedy or lazy matching), stored, fixed or dynamic blocks, levels 0–9 |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
 | `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
@@ -166,11 +174,12 @@ call z%set_comment('archive comment')
 ! close: in 'w'/'a' modes this writes the central directory and commits edits
 call z%commit(stat=ist)   ! optional: apply queued edits now and keep the archive open
 call z%close(stat=ist)
+call z%close(discard=.true.)   ! mode 'w': abandon the new archive (done)
 ```
 
 Options:
 - **Safety limits** (done): `set_limits(max_entry_size, max_total_size)`. They default to unlimited and stay set across open and close.
-- **Compression level** (Phase 3): an argument to `add_*`.
+- **Compression level** (done): `level=` on `add_file`, `add_string` and `add_bytes`; 0 stores, 1–9 deflate, default 6.
 - **Unsafe paths:** never allowed when extracting to a directory. To write an entry somewhere of your choosing, use `to_file`.
 - **Overwriting:** extraction replaces existing files, but only after the new data is complete and verified.
 
@@ -209,7 +218,7 @@ Options:
 | `test` | `fpm test` with debug flags |
 | `test-release` | `fpm test --profile release` |
 | `fixtures` | Regenerate the fixture archives with Python (`pixi run -e py fixtures`) |
-| `interop` | Fortran writes and Python verifies; Python writes and Fortran verifies |
+| `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level; `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python-written archives are covered by the committed fixtures |
 | `bench` | Throughput against `zip`/`unzip` and Python `zipfile` |
 
 ### Test suites (`test/`)
@@ -228,8 +237,8 @@ Options:
 - **Large files** (opt-in, not run in CI): entries over 4 GB and archives with more than 65,535 entries.
 
 ### Continuous integration
-A GitHub Actions matrix (ubuntu-latest, macos-latest, windows-latest) using
-`prefix-dev/setup-pixi` runs `pixi run test` and `pixi run interop` on every operating system.
+A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-latest) using
+`prefix-dev/setup-pixi` runs `pixi run test`, `pixi run test-release` and `pixi run -e py interop` on every operating system.
 
 ## Phases
 
@@ -238,7 +247,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, windows-latest) using
 | **0** ✅ | Setup: fix the build, compiler flags, pixi tasks, `.gitignore`, BSD-3-Clause `LICENSE`, test-drive, CI; first part of `zip_os` (the C bindings), so Windows CI proves they link | `pixi run test` passes on Linux, macOS and Windows CI |
 | **1** ✅ | `zip_kinds`, `zip_errors`, `zip_bytes`, `zip_crc32`, `zip_format`, `zip_archives`; read-only access to **stored** entries; listing; malformed-archive and fuzz tests | Lists and extracts stored archives made by Python |
 | **2** ✅ | `zip_stream`, `zip_inflate`; extract to file, directory, string or bytes; `extract_all`; `zip_path` (CP437, zip slip); safety limits; overlap check | Reads every fixture; malformed-archive suite and fuzzing never crash |
-| **3** | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
+| **3** ✅ | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
 | **4** | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
 | **5** | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
 | **6** | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
@@ -250,6 +259,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 - Inflate throughput within 2–3× of zlib. Measured: 2.4× zlib's time, CRC included, on 120 MB of mixed text and random data.
 - CRC-32 above 1 GB/s with slicing-by-8 at `-O3`.
+- Deflate within about 10% of zlib's compressed size. Measured: equal to zlib, to within a few bytes, at every level from 1 to 9 on 4.5 MB of text, CSV, source code and binary data. Writing all ten levels takes about 1.45× zlib's time, CRC included.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Removing or renaming an entry costs one raw byte copy of the archive, with no recompression.
 
@@ -263,6 +273,8 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Test framework | test-drive, as a dev-only dependency |
 | License | BSD-3-Clause |
 | Timestamps | Current time by default, or `mtime=` supplied by the caller. No C call to read a file's modification time. |
+| Deflate design | zlib's: hash chains, zlib's per-level parameters, lazy matching from level 4, 16K-symbol blocks, each written stored, fixed or dynamic, whichever is smallest |
+| Incompressible entries | Stored, never larger than the input |
 
 ## References
 
@@ -282,6 +294,10 @@ Lessons from implementation that aren't obvious from the code:
 - **Pure procedures and internal procedures:** an internal procedure of a `pure` routine can't modify its host's variables. `sort_index` isn't `pure` for that reason.
 - **Codecs stream through abstract sources and sinks.** `inflate` takes a `class(byte_source)` and a `class(byte_sink)`. The archive's `entry_sink` checks size and CRC and routes the data to a file, memory or nowhere. There are no callbacks or resumable state machines, and tests can decode raw streams from memory.
 - **Extraction writes `<dest>.zip-fortran-tmp`**, then replaces the destination only after the size and CRC check out.
+- **Never pass one variable as both an `intent(in)` argument and an `intent(out)` allocatable.** The `intent(out)` deallocates it on entry, so the input is gone before it is read (found in `add_file`).
+- **Fortran can't truncate a file.** When a failed or re-stored entry left bytes past the end, the writer copies the good prefix to a new file instead.
+- **`achar(i)` is only defined for 0–127** and gfortran warns (`-Wsurprising`) above that. Build UTF-8 bytes with `char(i)`.
+- **fpm examples need `[[example]]` entries** because `auto-examples` is off. Programs under `test/` would be run as tests, so the interop writer lives in `example/`.
 - **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
 
 ## Coding conventions

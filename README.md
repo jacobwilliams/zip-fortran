@@ -13,6 +13,7 @@ pixi run build          # debug build with runtime checks
 pixi run test           # test suite, debug
 pixi run test-release   # test suite, optimized
 pixi run run            # the zipf command-line tool
+pixi run -e py interop  # check our archives with Python's zipfile; compare sizes with zlib
 ```
 
 Without pixi, any recent gfortran and [fpm](https://fpm.fortran-lang.org) work:

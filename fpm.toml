@@ -24,3 +24,9 @@ library = true
 [dev-dependencies]
 test-drive.git = "https://github.com/fortran-lang/test-drive"
 test-drive.tag = "v0.6.1"
+
+# Writes archives for the Python cross-check (pixi run -e py interop).
+[[example]]
+name = "interop_write"
+source-dir = "example"
+main = "interop_write.f90"

@@ -6,7 +6,7 @@
 module zip_format
     use zip_kinds
     use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_NOT_ZIP, ZIP_ERR_UNSUPPORTED
-    use zip_bytes, only: get_u16, get_u32, read_at, bytes_to_string
+    use zip_bytes, only: get_u16, get_u32, put_u16, put_u32, read_at, bytes_to_string, string_to_bytes
     use zip_path, only: cp437_to_utf8
     implicit none
     private
@@ -58,6 +58,7 @@ module zip_format
     public :: find_eocd
     public :: parse_central_directory
     public :: read_local_header
+    public :: local_header_bytes, central_header_bytes, eocd_bytes
 
 contains
 
@@ -354,6 +355,73 @@ contains
             end if
         end if
     end subroutine read_local_header
+
+    ! ------------------------------------------------------------------------
+    ! Serialization (writing)
+    ! ------------------------------------------------------------------------
+
+    !> Local file header for `rec` (no extra field).
+    pure function local_header_bytes(rec) result(b)
+        type(central_record), intent(in) :: rec  !! the entry; raw_name is written
+        integer(int8), allocatable :: b(:)
+        allocate(b(local_header_size + len(rec%raw_name)))
+        call put_u32(b, 1, sig_local_header)
+        call put_u16(b, 5, int(rec%version_needed, int32))
+        call put_u16(b, 7, int(rec%flags, int32))
+        call put_u16(b, 9, int(rec%method, int32))
+        call put_u16(b, 11, int(rec%dos_time, int32))
+        call put_u16(b, 13, int(rec%dos_date, int32))
+        call put_u32(b, 15, rec%crc)
+        call put_u32(b, 19, rec%csize)
+        call put_u32(b, 23, rec%usize)
+        call put_u16(b, 27, int(len(rec%raw_name), int32))
+        call put_u16(b, 29, 0_int32)
+        b(local_header_size + 1:) = string_to_bytes(rec%raw_name)
+    end function local_header_bytes
+
+    !> Central directory header for `rec` (no extra field or comment).
+    pure function central_header_bytes(rec) result(b)
+        type(central_record), intent(in) :: rec  !! the entry; raw_name is written
+        integer(int8), allocatable :: b(:)
+        allocate(b(central_header_size + len(rec%raw_name)))
+        call put_u32(b, 1, sig_central_header)
+        call put_u16(b, 5, int(rec%version_made_by, int32))
+        call put_u16(b, 7, int(rec%version_needed, int32))
+        call put_u16(b, 9, int(rec%flags, int32))
+        call put_u16(b, 11, int(rec%method, int32))
+        call put_u16(b, 13, int(rec%dos_time, int32))
+        call put_u16(b, 15, int(rec%dos_date, int32))
+        call put_u32(b, 17, rec%crc)
+        call put_u32(b, 21, rec%csize)
+        call put_u32(b, 25, rec%usize)
+        call put_u16(b, 29, int(len(rec%raw_name), int32))
+        call put_u16(b, 31, 0_int32)
+        call put_u16(b, 33, 0_int32)
+        call put_u16(b, 35, 0_int32)
+        call put_u16(b, 37, int(rec%internal_attr, int32))
+        call put_u32(b, 39, rec%external_attr)
+        call put_u32(b, 43, rec%local_offset)
+        b(central_header_size + 1:) = string_to_bytes(rec%raw_name)
+    end function central_header_bytes
+
+    !> End-of-central-directory record.
+    pure function eocd_bytes(n_entries, cd_size, cd_offset, comment) result(b)
+        integer, intent(in) :: n_entries  !! number of entries (at most 65535)
+        integer(int64), intent(in) :: cd_size  !! size of the central directory in bytes
+        integer(int64), intent(in) :: cd_offset  !! 0-based offset of the central directory
+        character(len=*), intent(in) :: comment  !! archive comment (at most 65535 bytes)
+        integer(int8), allocatable :: b(:)
+        allocate(b(eocd_size + len(comment)))
+        call put_u32(b, 1, sig_eocd)
+        call put_u16(b, 5, 0_int32)
+        call put_u16(b, 7, 0_int32)
+        call put_u16(b, 9, int(n_entries, int32))
+        call put_u16(b, 11, int(n_entries, int32))
+        call put_u32(b, 13, cd_size)
+        call put_u32(b, 17, cd_offset)
+        call put_u16(b, 21, int(len(comment), int32))
+        b(eocd_size + 1:) = string_to_bytes(comment)
+    end function eocd_bytes
 
     !> Decimal representation of an integer, without padding.
     pure function itoa(i) result(s)

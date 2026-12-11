@@ -30,6 +30,7 @@ python = ">=3.13"
 
 [feature.py.tasks]
 fixtures = { cmd = "python -I test/fixtures/make_fixtures.py test/fixtures", description = "Regenerate the committed test fixture archives" }
+interop = { cmd = "python -I test/interop/check_interop.py", description = "Check archives written by zip-fortran with Python's zipfile, and sizes against zlib" }
 
 [environments]
 py = { features = ["py"], solve-group = "default" }

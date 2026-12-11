@@ -57,8 +57,8 @@ contains
     !> "héllo_wörld_日本.txt" encoded as UTF-8.
     pure function utf8_name() result(s)
         character(len=:), allocatable :: s
-        s = 'h'//achar(195)//achar(169)//'llo_w'//achar(195)//achar(182)//'rld_' &
-            //achar(230)//achar(151)//achar(165)//achar(230)//achar(156)//achar(172)//'.txt'
+        s = 'h'//char(195)//char(169)//'llo_w'//char(195)//char(182)//'rld_' &
+            //char(230)//char(151)//char(165)//char(230)//char(156)//char(172)//'.txt'
     end function utf8_name
 
     !> Contents of the entry in utf8.zip.
