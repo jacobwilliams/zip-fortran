@@ -134,10 +134,10 @@ These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV,
 | write, level 1  |     127 MB/s |      158 MB/s |  114 MB/s |
 | write, level 6  |      29 MB/s |       35 MB/s |   33 MB/s |
 | write, level 9  |      16 MB/s |       19 MB/s |   18 MB/s |
-| read (inflate + CRC), level 6 archive | 472 MB/s | 672 MB/s | 233 MB/s |
-| CRC-32          |    3160 MB/s |    31000 MB/s |        – |
+| read (inflate + CRC), level 6 archive | 513 MB/s | 668 MB/s | 233 MB/s |
+| CRC-32          |    6130 MB/s |    30000 MB/s |        – |
 
-Compression is about 1.2× slower than zlib, and decompression about 1.3–1.45× slower. Compressed sizes are within 0.01% of zlib's. zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-8 table.
+Compression is about 1.2× slower than zlib, and decompression about 1.3–1.4× slower. Compressed sizes are within 0.01% of zlib's. zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
 ## Limitations
 

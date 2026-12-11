@@ -131,7 +131,7 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_kinds` | Integer kinds, format constants and record signatures |
 | `zip_errors` | Error codes, `zip_error` type, message helpers |
 | `zip_bytes` | Little-endian get/put, byte/string conversion, positioned file reads (`read_at`) |
-| `zip_crc32` | Table-driven CRC-32 using slicing-by-8 |
+| `zip_crc32` | Table-driven CRC-32 using slicing-by-16 |
 | `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations; codecs use these and know nothing about archives |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_huffman` | DEFLATE tables shared by both codecs; length-limited Huffman code construction |
@@ -293,8 +293,8 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 ## Performance targets
 
-- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.3–1.45× zlib's time, about 470 MB/s. Before tuning it was 2.2×.
-- CRC-32 above 1 GB/s with slicing-by-8 at `-O3`. Measured: about 3 GB/s. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
+- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.3–1.4× zlib's time, about 510 MB/s. Before tuning it was 2.2×.
+- CRC-32 above 1 GB/s with table lookups at `-O3`. Measured: about 3 GB/s with slicing-by-8, and about 6 GB/s with slicing-by-16, which made reading about 8% faster. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
 - Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes about 1.2× zlib's time at each level (127, 29 and 16 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
@@ -341,7 +341,7 @@ Lessons from implementation that aren't obvious from the code:
 - **Fortran can't truncate a file.** When a failed or re-stored entry left bytes past the end, the writer copies the good prefix to a new file instead.
 - **`achar(i)` is only defined for 0–127** and gfortran warns (`-Wsurprising`) above that. Build UTF-8 bytes with `char(i)`.
 - **fpm examples need `[[example]]` entries** because `auto-examples` is off. Programs under `test/` would be run as tests, so the interop writer lives in `example/`.
-- **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
+- **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Slicing-by-16 (16 tables, 16 KiB) runs at about 6 GB/s at `-O3`, twice the speed of slicing-by-8, against a target of 1 GB/s.
 
 - **No same-array slice copies or `where` in hot loops.** gfortran makes a temporary copy for `win(a:b) = win(c:d)` and for `where` on the same array, which made the deflate window slide, the hash-chain rebase and the inflate match copy several times slower. Plain `do` loops (which also give the byte-by-byte semantics an overlapping match copy needs) fixed it.
 - **Hot-path details that mattered** (Phase 6): the deflate bit writer stores 4 bytes at a time; the match search is a module-level `pure` routine on contiguous arrays that checks the match's last bytes first; inflate decodes short literal/length codes inline and tests a local `failed` flag instead of calling `err%ok()` per symbol.

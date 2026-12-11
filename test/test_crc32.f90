@@ -1,4 +1,4 @@
-!> CRC-32: known values, and slicing-by-8 against a bit-at-a-time reference.
+!> CRC-32: known values, and slicing-by-16 against a bit-at-a-time reference.
 module test_crc32
     use testdrive, only: new_unittest, unittest_type, error_type, check
     use zip_kinds, only: int8, int32, int64
@@ -74,7 +74,7 @@ contains
         call check(error, crc32_update(123456_int64, none), 123456_int64, 'empty update leaves CRC unchanged')
     end subroutine test_empty
 
-    !> Every length 0..64 (all tail lengths of the 8-byte loop), plus a long buffer.
+    !> Every length 0..64 (all tail lengths of the 16-byte loop), plus a long buffer.
     subroutine test_matches_reference(error)
         type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8), allocatable :: buf(:)

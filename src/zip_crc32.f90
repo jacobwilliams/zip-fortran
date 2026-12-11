@@ -1,7 +1,7 @@
 !> CRC-32 (ISO-HDLC / ZIP / zlib: reflected polynomial 0xEDB88320).
 !>
-!> Uses slicing-by-8: eight 256-entry tables let the main loop consume 8
-!> bytes per iteration. All tables are compile-time constants (no lazy
+!> Uses slicing-by-16: sixteen 256-entry tables let the main loop consume
+!> 16 bytes per iteration. All tables are compile-time constants (no lazy
 !> initialization), so the module is thread-safe.
 !>
 !> CRC values are passed as int64 in the range 0..2**32-1. Start with 0 and
@@ -41,6 +41,14 @@ module zip_crc32
     integer(int32), parameter :: t5(0:255) = ieor(shiftr(t4,8), t0(iand(t4,255_int32)))
     integer(int32), parameter :: t6(0:255) = ieor(shiftr(t5,8), t0(iand(t5,255_int32)))
     integer(int32), parameter :: t7(0:255) = ieor(shiftr(t6,8), t0(iand(t6,255_int32)))
+    integer(int32), parameter :: t8(0:255) = ieor(shiftr(t7,8), t0(iand(t7,255_int32)))
+    integer(int32), parameter :: t9(0:255) = ieor(shiftr(t8,8), t0(iand(t8,255_int32)))
+    integer(int32), parameter :: t10(0:255) = ieor(shiftr(t9,8), t0(iand(t9,255_int32)))
+    integer(int32), parameter :: t11(0:255) = ieor(shiftr(t10,8), t0(iand(t10,255_int32)))
+    integer(int32), parameter :: t12(0:255) = ieor(shiftr(t11,8), t0(iand(t11,255_int32)))
+    integer(int32), parameter :: t13(0:255) = ieor(shiftr(t12,8), t0(iand(t12,255_int32)))
+    integer(int32), parameter :: t14(0:255) = ieor(shiftr(t13,8), t0(iand(t13,255_int32)))
+    integer(int32), parameter :: t15(0:255) = ieor(shiftr(t14,8), t0(iand(t14,255_int32)))
 
 contains
 
@@ -56,12 +64,14 @@ contains
         c = not(u32_to_i32(crc))
         n = size(buf)
         i = 1
-        do while (i + 7 <= n)
+        do while (i + 15 <= n)
             one = ieor(c, ior(ior(b(i), shiftl(b(i+1), 8)), ior(shiftl(b(i+2), 16), shiftl(b(i+3), 24))))
-            c = ieor(ieor(ieor(t7(iand(one, 255_int32)), t6(iand(shiftr(one, 8), 255_int32))), &
-                          ieor(t5(iand(shiftr(one, 16), 255_int32)), t4(shiftr(one, 24)))), &
-                     ieor(ieor(t3(b(i+4)), t2(b(i+5))), ieor(t1(b(i+6)), t0(b(i+7)))))
-            i = i + 8
+            c = ieor(ieor(ieor(ieor(t15(iand(one, 255_int32)), t14(iand(shiftr(one, 8), 255_int32))), &
+                               ieor(t13(iand(shiftr(one, 16), 255_int32)), t12(shiftr(one, 24)))), &
+                          ieor(ieor(t11(b(i+4)), t10(b(i+5))), ieor(t9(b(i+6)), t8(b(i+7))))), &
+                     ieor(ieor(ieor(t7(b(i+8)), t6(b(i+9))), ieor(t5(b(i+10)), t4(b(i+11)))), &
+                          ieor(ieor(t3(b(i+12)), t2(b(i+13))), ieor(t1(b(i+14)), t0(b(i+15))))))
+            i = i + 16
         end do
         do while (i <= n)
             c = ieor(shiftr(c, 8), t0(iand(ieor(c, b(i)), 255_int32)))
