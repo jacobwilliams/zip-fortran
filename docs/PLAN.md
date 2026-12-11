@@ -28,9 +28,8 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **The skeleton does not build yet.** `app/main.f90` never `use`s the library module, so fpm drops `src/zip_module.f90` from the build. macOS `ar` then fails because it has no files to put in the library archive. This goes away once the app uses the library. Until then, `fpm build --no-prune` works around it.
-- `fpm.toml` still has the placeholder license `"license"`. It becomes `"BSD-3-Clause"`, with a matching `LICENSE` file.
-- `.gitignore` needs `build/`.
+- **Phase 0 is done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
 
@@ -53,21 +52,26 @@ We write CRC-32, DEFLATE decompression (inflate) and DEFLATE compression ourselv
 | Delete a file | `open` + `close(status='delete')` |
 | Copy a file | Stream read/write in chunks |
 | Current time (for entry timestamps) | `date_and_time` |
-| Path separator | Detected at run time (see below) |
+| Path separator | Always `/` (see below) |
 | **Rename a file** | **C `rename`** (`iso_c_binding`). Standard Fortran has no rename, and copying then deleting can't replace a file safely. |
-| **Create a directory** | **C `mkdir` (POSIX) / `_mkdir` (Windows)**. Standard Fortran cannot create directories. `execute_command_line('mkdir ...')` depends on the shell, quoting and the platform, so it is not robust enough. |
+| **Create a directory** | **C `mkdir`**. Standard Fortran cannot create directories. `execute_command_line('mkdir ...')` depends on the shell, quoting and the platform, so it is not robust enough. |
 
-That is the complete list of C calls: `rename`, `mkdir` and `_mkdir`, all declared in a single module, `zip_os`. There is no C source code.
+That is the complete list of C calls: `rename` and `mkdir`, both declared in a single module, `zip_os`. There is no C source code and no preprocessor.
 
 **Cross-platform details:**
-- `mkdir` takes 2 arguments on POSIX, and `_mkdir` takes 1 on Windows. `zip_os.F90` is preprocessed and picks the right interface with `#ifdef _WIN32`. Phase 0 checks that the pixi gfortran defines `_WIN32` on win-64 and that fpm passes it through.
+- **No compile-time OS detection.** Phase 0 showed it can't be done reliably:
+  - gfortran's preprocessor defines no OS macros (`_WIN32`, `__APPLE__`, `__linux__`).
+  - fpm `[features]` can add an OS-specific `-D` flag, but fpm drops it when zip-fortran is built as **another package's dependency**.
+
+  So every source file is plain `.f90`, and the same code is compiled everywhere.
+- `mkdir` is bound with the POSIX signature `int mkdir(const char*, mode_t)` on every platform. On Windows, MinGW's `mkdir` is a 1-argument alias for `_mkdir`. Under the x64 and ARM64 register calling conventions, the extra `mode` argument is ignored. Windows CI checks this.
 - C `rename` replaces an existing file on POSIX but fails on Windows. To replace an archive the same way on every platform:
   1. rename the original to a backup name
   2. rename the temp file to the original name
   3. delete the backup in Fortran
 
   If step 2 fails, the backup is renamed back. At no point is the original lost.
-- **Path separator:** the code doesn't assume `/` or `\`. On Windows both separators are accepted, and drive letters are recognized. Entry names inside the archive always use `/`, as the format requires.
+- **Path separator:** the library always builds local paths with `/`, which the Windows C runtime and gfortran accept. Paths given by the caller are used as they are. When checking entry names (zip slip), `\` and drive letters (`C:`) are treated as dangerous **on every platform**, so an archive behaves the same wherever it is extracted. Entry names inside the archive always use `/`, as the format requires.
 - **Timestamps:** standard Fortran cannot read a file's modification time, and that is not worth a C call. Added entries get the current time from `date_and_time`, unless the caller passes `mtime=` explicitly.
 
 ### 4. Error handling
@@ -102,7 +106,7 @@ We write the local header, stream the compressed data, then seek back and fill i
 | `zip_deflate` | LZ77 with hash chains, fixed and dynamic Huffman, levels 0–9 |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
-| `zip_os` (`.F90`, preprocessed) | The only C bindings (`rename`, `mkdir`/`_mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names; path separator |
+| `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
 | `zip_archive` | The `zip_archive` and `zip_entry` types: the main API |
 | `zip_fortran` | Public module that re-exports the user-facing API |
 
@@ -218,7 +222,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, windows-latest) using
 
 | # | Scope | Exit criteria |
 |---|---|---|
-| **0** | Setup: fix the build, compiler flags, pixi tasks, `.gitignore`, BSD-3-Clause `LICENSE`, test-drive, CI; check that `_WIN32` reaches preprocessed `.F90` files | `pixi run test` passes on Linux, macOS and Windows CI |
+| **0** ✅ | Setup: fix the build, compiler flags, pixi tasks, `.gitignore`, BSD-3-Clause `LICENSE`, test-drive, CI; first part of `zip_os` (the C bindings), so Windows CI proves they link | `pixi run test` passes on Linux, macOS and Windows CI |
 | **1** | `zip_kinds`, `zip_error`, `zip_bytes`, `zip_crc32`, `zip_format`; read-only access to **stored** entries; listing | Lists and extracts stored archives made by Python |
 | **2** | `zip_inflate`; extract to file, string or bytes; `test()`; `zip_path`/`zip_os`; safety limits | Reads every fixture; malformed-archive suite and fuzzing never crash |
 | **3** | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
@@ -241,7 +245,8 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Topic | Decision |
 |---|---|
 | Moving files out of an archive | Means extraction: entries are either kept in the archive or removed from it (`remove=.true.`). No moving between archives. |
-| C-library calls | Only where standard Fortran cannot do the job: `rename` and `mkdir`/`_mkdir`. Everything must work on Linux, macOS and Windows. |
+| C-library calls | Only where standard Fortran cannot do the job: `rename` and `mkdir`. Everything must work on Linux, macOS and Windows. |
+| Preprocessor | None. OS macros aren't available from gfortran, and fpm drops OS-specific flags for dependencies (found in Phase 0). |
 | Test framework | test-drive, as a dev-only dependency |
 | License | BSD-3-Clause |
 | Timestamps | Current time by default, or `mtime=` supplied by the caller. No C call to read a file's modification time. |

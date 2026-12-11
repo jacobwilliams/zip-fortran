@@ -1,0 +1,92 @@
+!> Operating-system layer.
+!>
+!> This is the only module that calls the C library, and only for what
+!> standard Fortran cannot do: renaming a file and creating a directory.
+!> Everything else (delete, exists, size, copy) is plain Fortran.
+!>
+!> No preprocessor is used, so the same source builds everywhere, including
+!> when zip-fortran is compiled as a dependency of another fpm package.
+!>
+!> Cross-platform notes:
+!>  * Paths are passed to the C library unchanged. The Windows C runtime
+!>    accepts both '/' and '\', so the library always builds paths with '/'.
+!>  * `mkdir` is bound with the POSIX signature `int mkdir(const char*, mode_t)`.
+!>    On Windows (MinGW), `mkdir` is the 1-argument alias of `_mkdir`. Under the
+!>    x64 and ARM64 register calling conventions the extra argument is simply
+!>    ignored, so one binding works on every supported platform.
+module zip_os
+    use, intrinsic :: iso_c_binding, only: c_int, c_char, c_null_char
+    implicit none
+    private
+
+    public :: zip_rename_file
+    public :: zip_make_dir
+    public :: zip_delete_file
+    public :: zip_file_exists
+
+    interface
+        function c_rename(old, new) bind(C, name='rename') result(r)
+            import :: c_int, c_char
+            character(kind=c_char), dimension(*), intent(in) :: old, new
+            integer(c_int) :: r
+        end function c_rename
+
+        function c_mkdir(path, mode) bind(C, name='mkdir') result(r)
+            import :: c_int, c_char
+            character(kind=c_char), dimension(*), intent(in) :: path
+            integer(c_int), value :: mode
+            integer(c_int) :: r
+        end function c_mkdir
+    end interface
+
+    !> Permissions for new directories (rwxr-xr-x before umask; ignored on Windows).
+    integer(c_int), parameter :: default_dir_mode = int(o'755', c_int)
+
+contains
+
+    !> Rename (move) a file. Fails if `new` exists on Windows, but replaces it
+    !> on POSIX: callers needing identical behavior must delete `new` first.
+    subroutine zip_rename_file(old, new, stat)
+        character(len=*), intent(in) :: old, new
+        integer, intent(out) :: stat
+        stat = int(c_rename(old//c_null_char, new//c_null_char))
+    end subroutine zip_rename_file
+
+    !> Create one directory (not its parents). Succeeds if it already exists.
+    subroutine zip_make_dir(path, stat)
+        character(len=*), intent(in) :: path
+        integer, intent(out) :: stat
+        stat = int(c_mkdir(path//c_null_char, default_dir_mode))
+        if (stat /= 0) then
+            if (zip_dir_exists(path)) stat = 0
+        end if
+    end subroutine zip_make_dir
+
+    !> Delete a file. `stat` is nonzero if it did not exist or could not be removed.
+    subroutine zip_delete_file(path, stat)
+        character(len=*), intent(in) :: path
+        integer, intent(out) :: stat
+        integer :: iunit
+        open(newunit=iunit, file=path, status='old', iostat=stat)
+        if (stat /= 0) return
+        close(iunit, status='delete', iostat=stat)
+    end subroutine zip_delete_file
+
+    !> True if `path` names an existing file.
+    logical function zip_file_exists(path) result(exists)
+        character(len=*), intent(in) :: path
+        inquire(file=path, exist=exists)
+    end function zip_file_exists
+
+    !> True if `path` is a directory we can create files in.
+    !> (INQUIRE on a directory is not portable, so probe by creating a file.)
+    logical function zip_dir_exists(path) result(exists)
+        character(len=*), intent(in) :: path
+        integer :: iunit, ios
+        open(newunit=iunit, file=path//'/.zip_fortran_probe', status='replace', &
+             access='stream', form='unformatted', action='write', iostat=ios)
+        exists = (ios == 0)
+        if (exists) close(iunit, status='delete', iostat=ios)
+    end function zip_dir_exists
+
+end module zip_os

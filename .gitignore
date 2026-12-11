@@ -2,4 +2,10 @@
 .pixi/*
 !.pixi/config.toml
 
+# fpm build output
+build/
+
+# test scratch output
+test/tmp/
+
 .DS_Store

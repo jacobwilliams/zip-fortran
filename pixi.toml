@@ -5,8 +5,20 @@ name = "zip-fortran"
 platforms = ["osx-arm64", "linux-64", "osx-64", "win-64"]
 version = "0.1.0"
 
-[tasks]
-
 [dependencies]
 gfortran = ">=16.2.0,<16.3"
 fpm = ">=0.14.0,<0.15"
+
+[activation.env]
+FPM_FC = "gfortran"
+# Added on top of fpm's debug profile: strict standard, warnings, all runtime checks.
+ZIP_DEBUG_FLAGS = "-std=f2018 -Wall -Wextra -Wimplicit-interface -Wno-maybe-uninitialized -fcheck=all -fbacktrace -ffpe-trap=invalid,zero,overflow -g -O0"
+
+[tasks]
+build = { cmd = "fpm build --profile debug --flag \"$ZIP_DEBUG_FLAGS\"", description = "Build the library and zipf (debug, runtime checks)" }
+build-release = { cmd = "fpm build --profile release", description = "Build the library and zipf (optimized)" }
+test = { cmd = "fpm test --profile debug --flag \"$ZIP_DEBUG_FLAGS\"", description = "Run the test suite (debug, runtime checks)" }
+test-release = { cmd = "fpm test --profile release", description = "Run the test suite (optimized)" }
+run = { cmd = "fpm run --profile release --", description = "Run the zipf command-line tool" }
+clean = { cmd = "fpm clean --all", description = "Remove build output" }
+ci = { depends-on = ["test", "test-release"], description = "Everything CI runs" }
