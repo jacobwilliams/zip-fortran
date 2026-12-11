@@ -1,0 +1,433 @@
+!> DEFLATE decompression (RFC 1951).
+!>
+!> Streaming: compressed bytes are pulled from a `byte_source` in chunks and
+!> output is pushed to a `byte_sink` in pieces of at most 32 KiB, so memory
+!> use is fixed (a 64 KiB circular window plus an input buffer) whatever the
+!> size of the data.
+!>
+!> Huffman codes are decoded with a 2**10-entry lookup table; the few longer
+!> codes fall back to canonical decoding. Every input is validated: invalid
+!> or over-subscribed codes, bad lengths, distances reaching before the start
+!> of the output, and truncated input all give ZIP_ERR_FORMAT, never an
+!> out-of-bounds access.
+module zip_inflate
+    use zip_kinds, only: int8, int32, int64
+    use zip_errors, only: zip_error, ZIP_ERR_FORMAT
+    use zip_stream, only: byte_source, byte_sink
+    use zip_bytes, only: to_int8
+    implicit none
+    private
+
+    public :: inflate
+
+    integer, parameter :: max_bits = 15                    !! longest Huffman code
+    integer, parameter :: fast_bits = 10                   !! lookup-table index width
+    integer, parameter :: fast_size = 2**fast_bits
+    integer, parameter :: win_size = 65536                 !! circular output window
+    integer(int64), parameter :: win_mask = win_size - 1
+    integer, parameter :: max_dist = 32768                 !! largest back-reference distance
+    integer, parameter :: in_chunk = 65536                 !! input read size
+
+    !> Base lengths and extra bits for length symbols 257..285.
+    integer, parameter :: len_base(257:285) = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, &
+                                               35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    integer, parameter :: len_extra(257:285) = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, &
+                                                3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    !> Base distances and extra bits for distance symbols 0..29.
+    integer, parameter :: dist_base(0:29) = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, &
+                                             257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, &
+                                             8193, 12289, 16385, 24577]
+    integer, parameter :: dist_extra(0:29) = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, &
+                                              7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    !> Order in which code-length code lengths are stored in a dynamic block header.
+    integer, parameter :: clen_order(19) = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+    !> A canonical Huffman code.
+    type :: huffman
+        !> Lookup by the next fast_bits input bits (bit-reversed): symbol*16 + length,
+        !> or 0 if the code is longer than fast_bits or the bit pattern is invalid.
+        integer(int32) :: fast(0:fast_size - 1) = 0
+        integer :: count(0:max_bits) = 0       !! number of codes of each length
+        integer :: symbol(0:287) = 0           !! symbols ordered by code
+    end type huffman
+
+contains
+
+    !> Decompress a raw DEFLATE stream from `source` into `sink`.
+    subroutine inflate(source, sink, err, total_out)
+        class(byte_source), intent(inout) :: source  !! compressed data
+        class(byte_sink), intent(inout) :: sink  !! receives the decompressed data
+        type(zip_error), intent(inout) :: err  !! set on failure
+        integer(int64), intent(out), optional :: total_out  !! number of bytes written to sink
+
+        integer(int8), allocatable :: inbuf(:), win(:)
+        integer :: in_pos, in_len
+        logical :: in_eof
+        integer(int64) :: bitbuf
+        integer :: bitcnt, padded
+        integer(int64) :: total, flushed
+        type(huffman) :: lit, dist
+        logical :: last, have_fixed
+        type(huffman) :: fixed_lit, fixed_dist
+
+        allocate(inbuf(in_chunk), win(0:win_size - 1))
+        in_pos = 1
+        in_len = 0
+        in_eof = .false.
+        bitbuf = 0
+        bitcnt = 0
+        padded = 0
+        total = 0
+        flushed = 0
+        have_fixed = .false.
+
+        do
+            last = getbits(1) == 1
+            select case (getbits(2))
+            case (0)
+                call stored_block()
+            case (1)
+                if (.not. have_fixed) then
+                    call build_fixed(fixed_lit, fixed_dist)
+                    have_fixed = .true.
+                end if
+                call codes_block(fixed_lit, fixed_dist)
+            case (2)
+                call dynamic_header()
+                if (err%ok()) call codes_block(lit, dist)
+            case default
+                call fail('invalid block type')
+            end select
+            if (.not. err%ok()) exit
+            if (last) exit
+        end do
+        if (err%ok()) call flush()
+        if (present(total_out)) total_out = total
+
+    contains
+
+        !> Record a decoding error (only the first one is kept).
+        subroutine fail(message)
+            character(len=*), intent(in) :: message  !! what is wrong with the data
+            if (err%ok()) call err%set(ZIP_ERR_FORMAT, 'invalid deflate data: '//message)
+        end subroutine fail
+
+        !> Ensure at least n bits are buffered (n <= 32). Past the end of
+        !> the input, zero bits are supplied but counted in `padded`, so that
+        !> consuming them can be detected as truncation.
+        subroutine need(n)
+            integer, intent(in) :: n  !! number of bits required
+            do while (bitcnt < n)
+                if (in_pos > in_len .and. .not. in_eof) then
+                    call source%read(inbuf, in_len, err)
+                    in_pos = 1
+                    if (in_len == 0 .or. .not. err%ok()) then
+                        in_eof = .true.
+                        in_len = 0
+                    end if
+                end if
+                if (in_pos <= in_len) then
+                    bitbuf = ior(bitbuf, shiftl(iand(int(inbuf(in_pos), int64), 255_int64), bitcnt))
+                    in_pos = in_pos + 1
+                else
+                    padded = padded + 8
+                end if
+                bitcnt = bitcnt + 8
+            end do
+        end subroutine need
+
+        !> Discard n buffered bits; fails if that would consume padding.
+        subroutine drop(n)
+            integer, intent(in) :: n  !! number of bits to discard
+            if (n > bitcnt - padded) call fail('unexpected end of data')
+            bitbuf = shiftr(bitbuf, n)
+            bitcnt = bitcnt - n
+            padded = max(0, min(padded, bitcnt))
+        end subroutine drop
+
+        !> Next n bits of input as an unsigned integer (n <= 16).
+        integer function getbits(n)
+            integer, intent(in) :: n  !! number of bits to read
+            if (n == 0) then
+                getbits = 0
+                return
+            end if
+            call need(n)
+            getbits = int(iand(bitbuf, shiftl(1_int64, n) - 1))
+            call drop(n)
+        end function getbits
+
+        !> Decode one symbol with code `h`; returns -1 (and fails) if the bits
+        !> are not a valid code.
+        integer function decode(h)
+            type(huffman), intent(in) :: h  !! the code to decode with
+            integer :: e, code, first, idx, l, cnt
+            call need(max_bits)
+            e = h%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
+            if (e /= 0) then
+                call drop(iand(e, 15))
+                decode = shiftr(e, 4)
+                return
+            end if
+            ! Canonical decoding, one bit at a time (codes longer than fast_bits).
+            code = 0
+            first = 0
+            idx = 0
+            do l = 1, max_bits
+                code = ior(code, int(iand(shiftr(bitbuf, l - 1), 1_int64)))
+                cnt = h%count(l)
+                if (code - cnt < first) then
+                    call drop(l)
+                    decode = h%symbol(idx + code - first)
+                    return
+                end if
+                idx = idx + cnt
+                first = shiftl(first + cnt, 1)
+                code = shiftl(code, 1)
+            end do
+            call fail('invalid Huffman code')
+            decode = -1
+        end function decode
+
+        !> Append one byte to the output.
+        subroutine put_byte(b)
+            integer, intent(in) :: b  !! byte value 0..255
+            win(iand(total, win_mask)) = to_int8(int(b, int32))
+            total = total + 1
+        end subroutine put_byte
+
+        !> Send everything not yet written to the sink.
+        subroutine flush()
+            integer :: s, e
+            if (total == flushed) return
+            s = int(iand(flushed, win_mask))
+            e = int(iand(total, win_mask))
+            if (s < e) then
+                call sink%put(win(s:e - 1), err)
+            else
+                call sink%put(win(s:win_size - 1), err)
+                if (err%ok() .and. e > 0) call sink%put(win(0:e - 1), err)
+            end if
+            flushed = total
+        end subroutine flush
+
+        !> Block type 0: LEN, NLEN and raw bytes, starting on a byte boundary.
+        subroutine stored_block()
+            integer :: n, nlen, k
+            call drop(mod(bitcnt, 8))
+            n = getbits(16)
+            nlen = getbits(16)
+            if (.not. err%ok()) return
+            if (n /= ieor(nlen, 65535)) then
+                call fail('stored block length check failed')
+                return
+            end if
+            do k = 1, n
+                call put_byte(getbits(8))
+                if (.not. err%ok()) return
+                if (total - flushed >= max_dist) call flush()
+            end do
+        end subroutine stored_block
+
+        !> Decode literals and length/distance pairs until end of block.
+        subroutine codes_block(lc, dc)
+            type(huffman), intent(in) :: lc  !! literal/length code
+            type(huffman), intent(in) :: dc  !! distance code
+            integer :: sym, length, dsym, d, k
+            do
+                sym = decode(lc)
+                if (.not. err%ok()) return
+                if (sym < 256) then
+                    call put_byte(sym)
+                else if (sym == 256) then
+                    return
+                else
+                    if (sym > 285) then
+                        call fail('invalid length symbol')
+                        return
+                    end if
+                    length = len_base(sym) + getbits(len_extra(sym))
+                    dsym = decode(dc)
+                    if (.not. err%ok()) return
+                    if (dsym > 29) then
+                        call fail('invalid distance symbol')
+                        return
+                    end if
+                    d = dist_base(dsym) + getbits(dist_extra(dsym))
+                    if (.not. err%ok()) return
+                    if (d > total) then
+                        call fail('distance too far back')
+                        return
+                    end if
+                    do k = 1, length
+                        win(iand(total, win_mask)) = win(iand(total - d, win_mask))
+                        total = total + 1
+                    end do
+                end if
+                if (total - flushed >= max_dist) then
+                    call flush()
+                    if (.not. err%ok()) return
+                end if
+            end do
+        end subroutine codes_block
+
+        !> Read a dynamic block's code descriptions into `lit` and `dist`.
+        subroutine dynamic_header()
+            integer :: hlit, hdist, hclen, k, n, sym, rep, prev
+            integer :: lengths(0:318)
+            type(huffman) :: cl
+            hlit = getbits(5) + 257
+            hdist = getbits(5) + 1
+            hclen = getbits(4) + 4
+            if (.not. err%ok()) return
+            if (hlit > 286 .or. hdist > 30) then
+                call fail('too many length or distance symbols')
+                return
+            end if
+            lengths = 0
+            do k = 1, hclen
+                lengths(clen_order(k)) = getbits(3)
+            end do
+            if (.not. err%ok()) return
+            if (build(cl, lengths(0:18), .true.) /= 0) then
+                call fail('invalid code-length code')
+                return
+            end if
+            lengths = 0
+            n = 0
+            do while (n < hlit + hdist)
+                sym = decode(cl)
+                if (.not. err%ok()) return
+                if (sym < 16) then
+                    lengths(n) = sym
+                    n = n + 1
+                    cycle
+                end if
+                select case (sym)
+                case (16)
+                    if (n == 0) then
+                        call fail('repeat with no previous length')
+                        return
+                    end if
+                    prev = lengths(n - 1)
+                    rep = 3 + getbits(2)
+                case (17)
+                    prev = 0
+                    rep = 3 + getbits(3)
+                case default
+                    prev = 0
+                    rep = 11 + getbits(7)
+                end select
+                if (.not. err%ok()) return
+                if (n + rep > hlit + hdist) then
+                    call fail('too many code lengths')
+                    return
+                end if
+                lengths(n : n + rep - 1) = prev
+                n = n + rep
+            end do
+            if (lengths(256) == 0) then
+                call fail('no end-of-block code')
+                return
+            end if
+            if (build(lit, lengths(0 : hlit - 1), .false.) /= 0) then
+                call fail('invalid literal/length code')
+                return
+            end if
+            if (build(dist, lengths(hlit : hlit + hdist - 1), .false.) /= 0) then
+                call fail('invalid distance code')
+                return
+            end if
+        end subroutine dynamic_header
+
+    end subroutine inflate
+
+    !> Build a canonical Huffman code from code lengths.
+    !>
+    !> Returns 0 if the code is usable, nonzero if not. Over-subscribed codes
+    !> are always rejected. Incomplete codes are rejected, except (as in zlib)
+    !> a single code of length 1, or no codes at all for literal/length and
+    !> distance codes (an unused code then fails when decoded).
+    integer function build(h, lengths, complete)
+        type(huffman), intent(out) :: h  !! the code
+        integer, intent(in) :: lengths(0:)  !! code length of each symbol (0 = unused)
+        logical, intent(in) :: complete  !! true for the code-length code, which must be complete
+        integer :: offs(1:max_bits + 1), next(1:max_bits)
+        integer :: s, l, left, code, r, i, c, n_codes
+
+        h%count = 0
+        do s = 0, size(lengths) - 1
+            h%count(lengths(s)) = h%count(lengths(s)) + 1
+        end do
+        h%count(0) = 0
+        n_codes = sum(h%count(1:max_bits))
+        if (n_codes == 0) then
+            build = merge(1, 0, complete)
+            return
+        end if
+
+        left = 1
+        do l = 1, max_bits
+            left = 2 * left - h%count(l)
+            if (left < 0) then
+                build = -1
+                return
+            end if
+        end do
+        if (left > 0 .and. (complete .or. .not. (n_codes == 1 .and. h%count(1) == 1))) then
+            build = 1
+            return
+        end if
+
+        offs(1) = 0
+        do l = 1, max_bits
+            offs(l + 1) = offs(l) + h%count(l)
+        end do
+        do s = 0, size(lengths) - 1
+            if (lengths(s) /= 0) then
+                h%symbol(offs(lengths(s))) = s
+                offs(lengths(s)) = offs(lengths(s)) + 1
+            end if
+        end do
+
+        ! Canonical codes, then the bit-reversed fast lookup table.
+        code = 0
+        do l = 1, max_bits
+            code = shiftl(code + h%count(l - 1), 1)
+            next(l) = code
+        end do
+        h%fast = 0
+        do s = 0, size(lengths) - 1
+            l = lengths(s)
+            if (l == 0) cycle
+            c = next(l)
+            next(l) = next(l) + 1
+            if (l > fast_bits) cycle
+            r = 0
+            do i = 1, l
+                r = ior(shiftl(r, 1), iand(c, 1))
+                c = shiftr(c, 1)
+            end do
+            do i = r, fast_size - 1, shiftl(1, l)
+                h%fast(i) = s * 16 + l
+            end do
+        end do
+        build = 0
+    end function build
+
+    !> The fixed literal/length and distance codes of block type 1.
+    subroutine build_fixed(lit, dist)
+        type(huffman), intent(out) :: lit  !! fixed literal/length code
+        type(huffman), intent(out) :: dist  !! fixed distance code
+        integer :: lengths(0:287), status
+        lengths(0:143) = 8
+        lengths(144:255) = 9
+        lengths(256:279) = 7
+        lengths(280:287) = 8
+        status = build(lit, lengths, .false.)
+        ! All 32 distance codes (30 and 31 are invalid if used), so the code is complete.
+        lengths(0:31) = 5
+        status = build(dist, lengths(0:31), .false.)
+    end subroutine build_fixed
+
+end module zip_inflate

@@ -7,6 +7,7 @@ module zip_format
     use zip_kinds
     use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_NOT_ZIP, ZIP_ERR_UNSUPPORTED
     use zip_bytes, only: get_u16, get_u32, read_at, bytes_to_string
+    use zip_path, only: cp437_to_utf8
     implicit none
     private
 
@@ -47,8 +48,9 @@ module zip_format
         integer :: internal_attr = 0
         integer(int64) :: external_attr = 0
         integer(int64) :: local_offset = 0     !! 0-based, already corrected for any prefix
-        character(len=:), allocatable :: name
-        character(len=:), allocatable :: comment
+        character(len=:), allocatable :: name      !! UTF-8 name (converted from CP437 if not flagged UTF-8)
+        character(len=:), allocatable :: raw_name  !! name bytes exactly as stored
+        character(len=:), allocatable :: comment   !! UTF-8 comment (converted like the name)
         integer(int8), allocatable :: extra(:)
     end type central_record
 
@@ -277,12 +279,18 @@ contains
             call err%set(ZIP_ERR_FORMAT, 'central header fields extend past the central directory')
             return
         end if
-        rec%name = bytes_to_string(cd(q : q + n_name - 1))
+        rec%raw_name = bytes_to_string(cd(q : q + n_name - 1))
         q = q + n_name
         rec%extra = cd(q : q + n_extra - 1)
         q = q + n_extra
         rec%comment = bytes_to_string(cd(q : q + n_comment - 1))
         p = q + n_comment
+        if (btest(rec%flags, flag_utf8)) then
+            rec%name = rec%raw_name
+        else
+            rec%name = cp437_to_utf8(rec%raw_name)
+            rec%comment = cp437_to_utf8(rec%comment)
+        end if
 
         if (rec%csize == max_u32 .or. rec%usize == max_u32 .or. rec%local_offset == max_u32) then
             call err%set(ZIP_ERR_UNSUPPORTED, 'ZIP64 entries are not supported yet: "'//rec%name//'"')
@@ -329,7 +337,7 @@ contains
         allocate(name(n_name))
         call read_at(unit, file_size, rec%local_offset + local_header_size, name, err)
         if (.not. err%ok()) return
-        if (bytes_to_string(name) /= rec%name .or. n_name /= len(rec%name)) then
+        if (n_name /= len(rec%raw_name) .or. bytes_to_string(name) /= rec%raw_name) then
             call err%set(ZIP_ERR_FORMAT, 'local header name does not match central directory for "'//rec%name//'"')
             return
         end if

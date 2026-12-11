@@ -12,6 +12,7 @@ must stay in sync with test/fixture_data.f90.
 """
 
 import io
+import random
 import struct
 import sys
 import zipfile
@@ -35,6 +36,25 @@ FILES = [  # (name, data) in archive order; None data = directory
 ]
 
 
+# Data for levels.zip: checked through CRC and size, not compared byte by byte.
+SHORT = b"hello hello hello\n"                                   # small: fixed Huffman
+
+
+def pseudo_text(n_words, seed):
+    """Deterministic English-like text (dynamic Huffman, long matches)."""
+    words = ("the of and to in is was that for it with as his on be at by had are but from "
+             "or have an they which one you were her all she there would their we him been "
+             "zip deflate fortran archive window huffman").split()
+    rng = random.Random(seed)
+    return " ".join(rng.choice(words) for _ in range(n_words)).encode() + b"\n"
+
+
+TEXT = pseudo_text(30_000, 42)                                    # ~140 KB: wraps the 64 KiB window
+RANDOM = random.Random(1).randbytes(70_000)                       # incompressible: stored blocks
+REPEAT = b"a" * 1_000_000                                         # distance-1 matches, ratio ~1000
+CP437_NAME = bytes(range(128, 256)) + b".txt"
+
+
 def info(name, compress, comment=b""):
     zi = zipfile.ZipInfo(name, DATE_TIME)
     zi.compress_type = compress
@@ -47,14 +67,16 @@ def info(name, compress, comment=b""):
     return zi
 
 
-def build(entries, compress, comment=b"", fp=None):
-    """entries: list of (name, data[, entry_comment]). Returns bytes."""
+def build(entries, compress, comment=b"", fp=None, level=None):
+    """entries: list of (name, data[, entry_comment[, level]]). Returns bytes."""
     buf = fp if fp is not None else io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for e in entries:
             name, data = e[0], e[1]
             ecomment = e[2] if len(e) > 2 else b""
-            zf.writestr(info(name, compress, ecomment), b"" if data is None else data)
+            elevel = e[3] if len(e) > 3 else level
+            zf.writestr(info(name, compress, ecomment), b"" if data is None else data,
+                        compresslevel=elevel)
         zf.comment = comment
     return buf.getvalue() if fp is None else None
 
@@ -124,6 +146,47 @@ def main(outdir):
     enc = patch(enc, cd_offset(enc) + 8, "<H", 1)
     save(out / "encrypted.zip", enc)
 
+    # Deflate variety: stored blocks (level 0, random data), fixed and dynamic
+    # Huffman, long runs, and output larger than the 64 KiB window.
+    save(out / "levels.zip", build([
+        ("short.txt", SHORT, b"", 6),
+        ("text_level0.txt", TEXT[:20_000], b"", 0),
+        ("text_level1.txt", TEXT, b"", 1),
+        ("text_level9.txt", TEXT, b"", 9),
+        ("random.bin", RANDOM, b"", 6),
+        ("repeat.bin", REPEAT, b"", 9),
+        ("empty.bin", b"", b"", 6),
+    ], zipfile.ZIP_DEFLATED))
+    # Small dynamic-Huffman archive: the base for deflate fuzzing.
+    save(out / "small_deflated.zip", build([
+        ("a.txt", pseudo_text(60, 7)),
+        ("b.txt", SHORT),
+    ], zipfile.ZIP_DEFLATED))
+
+    # Name in CP437 (no UTF-8 flag): all 128 high bytes. The content is the
+    # name as UTF-8, which is what readers must convert it to.
+    cp = build([("x" * len(CP437_NAME), CP437_NAME.decode("cp437").encode("utf-8"))], zipfile.ZIP_STORED)
+    cp = bytearray(cp)
+    cp[30:30 + len(CP437_NAME)] = CP437_NAME
+    c0 = cd_offset(bytes(cp))
+    cp[c0 + 46:c0 + 46 + len(CP437_NAME)] = CP437_NAME
+    save(out / "cp437.zip", bytes(cp))
+
+    # Zip slip: unsafe names next to safe ones.
+    save(out / "zipslip.zip", build([
+        ("ok.txt", HELLO),
+        ("dir\\win.txt", HELLO),                # backslash separator: safe, extracts to dir/win.txt
+        ("../evil.txt", HELLO),
+        ("a/../../evil.txt", HELLO),
+        ("/abs/evil.txt", HELLO),
+        ("C:/evil.txt", HELLO),
+        ("C:evil.txt", HELLO),
+        ("..\\evil.txt", HELLO),
+        ("sub\\..\\..\\evil.txt", HELLO),
+        ("stream.txt:hidden", HELLO),             # NTFS alternate data stream
+        ("ctrl\x01.txt", HELLO),
+    ], zipfile.ZIP_STORED))
+
     # --- malformed archives ---------------------------------------------------
     # Built from a small archive so the committed files stay tiny.
     stored = build([("hello.txt", HELLO), ("dir/binary.bin", BINARY)], zipfile.ZIP_STORED)
@@ -156,6 +219,25 @@ def main(outdir):
     save(bad / "bad_crc.zip", patch(stored, data0, "<B", ord("J")))
     # Unknown compression method (99, AES) in both headers.
     save(bad / "unknown_method.zip", patch(patch(stored, 8, "<H", 99), cd + 10, "<H", 99))
+    # Overlapping entries (the classic zip bomb): the central directory lists
+    # the same local file twice.
+    one = build([("a.txt", HELLO)], zipfile.ZIP_STORED)
+    e1 = find_eocd(one)
+    c1 = cd_offset(one)
+    cdrec = one[c1:e1]
+    dup = one[:e1] + cdrec + one[e1:]
+    e2 = e1 + len(cdrec)
+    dup = patch(patch(dup, e2 + 8, "<H", 2), e2 + 10, "<H", 2)
+    dup = patch(dup, e2 + 12, "<I", 2 * len(cdrec))
+    save(bad / "overlapping_entries.zip", dup)
+    # Deflated entry declaring a size deflate cannot produce from its data.
+    small = build([("b.txt", SHORT)], zipfile.ZIP_DEFLATED)
+    sc = cd_offset(small)
+    save(bad / "impossible_ratio.zip",
+         patch(patch(small, sc + 24, "<I", 0x7FFFFFF0), 22, "<I", 0x7FFFFFF0))
+    # Deflated entry with corrupt compressed data (block type 3 = invalid).
+    _, d0 = first_lfh_data(small)
+    save(bad / "bad_deflate_data.zip", patch(small, d0, "<B", 0x07))
 
 
 if __name__ == "__main__":

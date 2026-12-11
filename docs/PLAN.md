@@ -28,8 +28,8 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phases 0 and 1 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
-- Archives with stored entries can be opened, listed, tested and extracted to a file, string or byte array. Deflated entries can be listed; extracting them comes in Phase 2.
+- **Phases 0, 1 and 2 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
@@ -72,7 +72,9 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
   3. delete the backup in Fortran
 
   If step 2 fails, the backup is renamed back. At no point is the original lost.
-- **Path separator:** the library always builds local paths with `/`, which the Windows C runtime and gfortran accept. Paths given by the caller are used as they are. When checking entry names (zip slip), `\` and drive letters (`C:`) are treated as dangerous **on every platform**, so an archive behaves the same wherever it is extracted. Entry names inside the archive always use `/`, as the format requires.
+- **Path separator:** the library always builds local paths with `/`, which the Windows C runtime and gfortran accept. Paths given by the caller are used as they are. When checking entry names (zip slip), the same rules apply **on every platform**, so an archive extracts the same way everywhere:
+  - `\` is treated as a separator.
+  - Absolute paths, drive letters, `..` components, `:` (which would create an NTFS alternate data stream) and control characters are rejected. Entry names inside the archive always use `/`, as the format requires.
 - **Timestamps:** standard Fortran cannot read a file's modification time, and that is not worth a C call. Added entries get the current time from `date_and_time`, unless the caller passes `mtime=` explicitly.
 
 ### 4. Error handling
@@ -104,6 +106,7 @@ We write the local header, stream the compressed data, then seek back and fill i
 | `zip_errors` | Error codes, `zip_error` type, message helpers |
 | `zip_bytes` | Little-endian get/put, byte/string conversion, positioned file reads (`read_at`) |
 | `zip_crc32` | Table-driven CRC-32 using slicing-by-8 |
+| `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations; codecs use these and know nothing about archives |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_deflate` | LZ77 with hash chains, fixed and dynamic Huffman, levels 0–9 |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
@@ -140,7 +143,9 @@ if (z%has_entry('dir/a.txt')) ...       ! or: i = z%find('dir/a.txt'), 0 if abse
 call z%extract('dir/a.txt', to_file='out/a.txt', stat=ist)
 call z%extract('dir/a.txt', to_string=txt, stat=ist)
 call z%extract('dir/a.txt', to_bytes=bytes, stat=ist)
+call z%extract('dir/a.txt', to_dir='out', stat=ist)        ! writes out/dir/a.txt
 call z%extract_all('outdir', stat=ist)
+call z%set_limits(max_entry_size=..., max_total_size=...)  ! optional safety limits
 
 ! extract and remove from the archive (needs mode='a')
 call z%extract('dir/a.txt', to_file='out/a.txt', remove=.true., stat=ist)
@@ -163,11 +168,11 @@ call z%commit(stat=ist)   ! optional: apply queued edits now and keep the archiv
 call z%close(stat=ist)
 ```
 
-Options (in a `zip_options` type or as arguments):
-- default compression level
-- maximum extracted size and maximum compression ratio (zip-bomb guard)
-- overwrite policy for extraction
-- whether to allow unsafe paths (default: no)
+Options:
+- **Safety limits** (done): `set_limits(max_entry_size, max_total_size)`. They default to unlimited and stay set across open and close.
+- **Compression level** (Phase 3): an argument to `add_*`.
+- **Unsafe paths:** never allowed when extracting to a directory. To write an entry somewhere of your choosing, use `to_file`.
+- **Overwriting:** extraction replaces existing files, but only after the new data is complete and verified.
 
 ## Robustness and security
 
@@ -176,8 +181,14 @@ Options (in a `zip_options` type or as arguments):
   - the CRC-32 is checked after every extraction
   - the output size must match the declared size
   - the local header must match the central directory entry it belongs to
-- **Zip bombs:** extraction stops at the configured maximum output size or compression ratio.
-- **Zip slip:** entry names with `..`, absolute paths or drive letters (`C:`), or names that would resolve outside the target directory, are refused when extracting to disk.
+- **Zip bombs:**
+  - **Overlapping entries** (the classic "overlapping files" bomb) are rejected when the archive is opened.
+  - **Declared size:** output must equal the declared size exactly, and decompression stops as soon as it exceeds it.
+  - **Impossible sizes:** a declared size larger than deflate could possibly produce from the compressed size is rejected before any work starts. Deflate's maximum is 1032:1.
+  - **Size limits:** optional, set with `set_limits`.
+  - **Memory buffers** grow with the actual output, not with the size a header claims.
+  - A separate "maximum compression ratio" limit was dropped. Deflate can't exceed 1032:1, so a ratio limit would only reject legitimate data such as long runs of one byte.
+- **Zip slip:** when extracting to a directory, entry names with `..` components, absolute paths, drive letters, `:` or control characters are refused (`ZIP_ERR_UNSAFE_PATH`). `extract_all` checks every name, and the total size, before writing anything.
 - **Inflate safety:** invalid Huffman codes, back-references that reach before the start of the output, and over-long streams are reported as errors.
 - **Safe edits:** archives are modified through a temp file plus the backup-and-rename sequence (design decisions 3 and 7). This works the same way on Windows, where `rename` won't overwrite an existing file.
 - **Extract with removal:** an entry is only removed after its extraction succeeded and its CRC checked out. If extraction fails, the entry stays in the archive.
@@ -226,7 +237,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, windows-latest) using
 |---|---|---|
 | **0** ✅ | Setup: fix the build, compiler flags, pixi tasks, `.gitignore`, BSD-3-Clause `LICENSE`, test-drive, CI; first part of `zip_os` (the C bindings), so Windows CI proves they link | `pixi run test` passes on Linux, macOS and Windows CI |
 | **1** ✅ | `zip_kinds`, `zip_errors`, `zip_bytes`, `zip_crc32`, `zip_format`, `zip_archives`; read-only access to **stored** entries; listing; malformed-archive and fuzz tests | Lists and extracts stored archives made by Python |
-| **2** | `zip_inflate`; extract to file, string or bytes; `test()`; `zip_path`/`zip_os`; safety limits | Reads every fixture; malformed-archive suite and fuzzing never crash |
+| **2** ✅ | `zip_stream`, `zip_inflate`; extract to file, directory, string or bytes; `extract_all`; `zip_path` (CP437, zip slip); safety limits; overlap check | Reads every fixture; malformed-archive suite and fuzzing never crash |
 | **3** | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
 | **4** | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
 | **5** | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
@@ -237,7 +248,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 ## Performance targets
 
-- Inflate throughput within 2–3× of zlib.
+- Inflate throughput within 2–3× of zlib. Measured: 2.4× zlib's time, CRC included, on 120 MB of mixed text and random data.
 - CRC-32 above 1 GB/s with slicing-by-8 at `-O3`.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Removing or renaming an entry costs one raw byte copy of the archive, with no recompression.
@@ -268,6 +279,9 @@ Lessons from implementation that aren't obvious from the code:
 - **A module can't share a name with a type it defines.** The modules are plural (`zip_errors`, `zip_archives`) and the types singular (`zip_error`, `zip_archive`).
 - **`-128_int8` doesn't compile.** It is a minus sign applied to `128_int8`, which overflows. Write `-127_int8 - 1_int8`.
 - **Validate before allocating.** Sizes in headers are untrusted. An entry is fully checked (`prepare_entry`) before memory is allocated from its declared size or an output file is created.
+- **Pure procedures and internal procedures:** an internal procedure of a `pure` routine can't modify its host's variables. `sort_index` isn't `pure` for that reason.
+- **Codecs stream through abstract sources and sinks.** `inflate` takes a `class(byte_source)` and a `class(byte_sink)`. The archive's `entry_sink` checks size and CRC and routes the data to a file, memory or nowhere. There are no callbacks or resumable state machines, and tests can decode raw streams from memory.
+- **Extraction writes `<dest>.zip-fortran-tmp`**, then replaces the destination only after the size and CRC check out.
 - **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
 
 ## Coding conventions

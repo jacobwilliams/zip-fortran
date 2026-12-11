@@ -21,6 +21,8 @@ module zip_os
 
     public :: zip_rename_file
     public :: zip_make_dir
+    public :: zip_make_dirs
+    public :: zip_replace_file
     public :: zip_delete_file
     public :: zip_file_exists
 
@@ -65,6 +67,34 @@ contains
             if (zip_dir_exists(path)) stat = 0
         end if
     end subroutine zip_make_dir
+
+    !> Create a directory and any missing parents (like `mkdir -p`).
+    !> Both '/' and '\' separate components.
+    subroutine zip_make_dirs(path, stat)
+        character(len=*), intent(in) :: path  !! directory to create
+        integer, intent(out) :: stat  !! 0 if the directory exists afterwards, nonzero otherwise
+        integer :: i
+        stat = 0
+        if (len(path) == 0) return
+        do i = 2, len(path)
+            if (path(i:i) /= '/' .and. path(i:i) /= '\') cycle
+            if (path(i-1:i-1) == '/' .or. path(i-1:i-1) == '\' .or. path(i-1:i-1) == ':') cycle  ! '//', root, 'C:\'
+            call zip_make_dir(path(1:i-1), stat)
+            if (stat /= 0) return
+        end do
+        if (path(len(path):len(path)) /= '/' .and. path(len(path):len(path)) /= '\') call zip_make_dir(path, stat)
+    end subroutine zip_make_dirs
+
+    !> Move `tmp` to `dest`, replacing `dest` if it exists. Unlike C `rename`,
+    !> this behaves the same on Windows and POSIX.
+    subroutine zip_replace_file(tmp, dest, stat)
+        character(len=*), intent(in) :: tmp  !! finished file to move into place
+        character(len=*), intent(in) :: dest  !! final name
+        integer, intent(out) :: stat  !! 0 on success, nonzero on failure
+        integer :: ios
+        if (zip_file_exists(dest)) call zip_delete_file(dest, ios)
+        call zip_rename_file(tmp, dest, stat)
+    end subroutine zip_replace_file
 
     !> Delete a file. `stat` is nonzero if it did not exist or could not be removed.
     subroutine zip_delete_file(path, stat)

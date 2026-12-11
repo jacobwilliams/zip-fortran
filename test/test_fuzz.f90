@@ -15,7 +15,8 @@ module test_fuzz
 
     public :: collect_fuzz_tests
 
-    character(len=*), parameter :: bases(2) = [character(len=16) :: 'comments.zip', 'descriptor.zip']
+    character(len=*), parameter :: bases(3) = [character(len=18) :: 'comments.zip', 'descriptor.zip', &
+                                                                     'small_deflated.zip']
 
 contains
 

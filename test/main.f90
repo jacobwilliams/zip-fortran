@@ -5,7 +5,9 @@ program tester
     use test_os, only: collect_os_tests
     use test_bytes, only: collect_bytes_tests
     use test_crc32, only: collect_crc32_tests
+    use test_inflate, only: collect_inflate_tests
     use test_read, only: collect_read_tests
+    use test_extract, only: collect_extract_tests
     use test_fuzz, only: collect_fuzz_tests
     implicit none
 
@@ -17,7 +19,9 @@ program tester
         new_testsuite('os', collect_os_tests), &
         new_testsuite('bytes', collect_bytes_tests), &
         new_testsuite('crc32', collect_crc32_tests), &
+        new_testsuite('inflate', collect_inflate_tests), &
         new_testsuite('read', collect_read_tests), &
+        new_testsuite('extract', collect_extract_tests), &
         new_testsuite('fuzz', collect_fuzz_tests) ]
 
     do i = 1, size(testsuites)

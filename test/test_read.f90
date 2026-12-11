@@ -32,9 +32,10 @@ contains
             new_unittest('prefixed-archive', test_prefixed), &
             new_unittest('data-descriptor', test_descriptor), &
             new_unittest('encrypted', test_encrypted), &
-            new_unittest('deflated-listing', test_deflated_listing), &
+            new_unittest('deflated', test_deflated), &
             new_unittest('malformed', test_malformed), &
-            new_unittest('no-partial-output', test_no_partial_output) ]
+            new_unittest('no-partial-output', test_no_partial_output), &
+            new_unittest('failure-keeps-existing-file', test_keeps_existing) ]
     end subroutine collect_read_tests
 
     ! --- helpers ---------------------------------------------------------------
@@ -343,12 +344,13 @@ contains
         call z%close()
     end subroutine test_encrypted
 
-    !> Phase 1: deflated archives can be listed; extraction comes in Phase 2.
-    subroutine test_deflated_listing(error)
+    !> Deflated entries (written by zlib via Python) extract to the same data as stored.zip.
+    subroutine test_deflated(error)
         type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s
+        integer(int8), allocatable :: b(:)
         integer :: ist
         call open_ok(z, 'deflated.zip', error); if (allocated(error)) return
         call check(error, z%count(), 5, 'entries'); if (allocated(error)) return
@@ -356,9 +358,17 @@ contains
         call check(error, e%method == zip_method_deflated .and. e%size == 100000 .and. &
                           e%compressed_size < e%size, 'big.bin is deflated'); if (allocated(error)) return
         call z%extract('hello.txt', to_string=s, stat=ist)
-        call check(error, ist, ZIP_ERR_UNSUPPORTED, 'deflate not yet')
+        call check(error, ist == ZIP_OK .and. s == hello_text(), 'hello.txt'); if (allocated(error)) return
+        call z%extract('empty.txt', to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. len(s) == 0, 'empty.txt'); if (allocated(error)) return
+        call z%extract('dir/binary.bin', to_bytes=b, stat=ist)
+        call check(error, ist == ZIP_OK .and. same_bytes(b, binary_data()), 'binary.bin'); if (allocated(error)) return
+        call z%extract('dir/sub/big.bin', to_bytes=b, stat=ist)
+        call check(error, ist == ZIP_OK .and. same_bytes(b, big_data()), 'big.bin'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test')
         call z%close()
-    end subroutine test_deflated_listing
+    end subroutine test_deflated
 
     !> Each malformed fixture fails with a specific code, either when opened
     !> or (if the damage is inside an entry) when its entries are tested.
@@ -382,10 +392,13 @@ contains
             case_t('lfh_offset_out_of_range.zip', ZIP_ERR_FORMAT,      0), &
             case_t('bad_local_signature.zip',     ZIP_OK, ZIP_ERR_FORMAT), &
             case_t('local_name_mismatch.zip',     ZIP_OK, ZIP_ERR_FORMAT), &
-            case_t('data_overlaps_cd.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('data_overlaps_cd.zip',        ZIP_ERR_FORMAT,      0), &
+            case_t('overlapping_entries.zip',     ZIP_ERR_FORMAT,      0), &
             case_t('stored_size_mismatch.zip',    ZIP_OK, ZIP_ERR_FORMAT), &
             case_t('bad_crc.zip',                 ZIP_OK, ZIP_ERR_CRC), &
-            case_t('unknown_method.zip',          ZIP_OK, ZIP_ERR_UNSUPPORTED) ]
+            case_t('unknown_method.zip',          ZIP_OK, ZIP_ERR_UNSUPPORTED), &
+            case_t('impossible_ratio.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('bad_deflate_data.zip',        ZIP_OK, ZIP_ERR_FORMAT) ]
         type(zip_archive) :: z
         type(case_t) :: c
         character(len=:), allocatable :: msg, f
@@ -422,5 +435,28 @@ contains
         call check(error, .not. zip_file_exists(scratch('bad_crc.txt')), 'no partial file')
         call z%close()
     end subroutine test_no_partial_output
+
+    !> A failed extraction leaves an existing destination file untouched.
+    subroutine test_keeps_existing(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        integer :: ist, iunit
+        character(len=8) :: before
+        call zip_make_dir('test/tmp', ist)
+        open(newunit=iunit, file=scratch('keep.txt'), status='replace', access='stream', form='unformatted')
+        write(iunit) 'original'
+        close(iunit)
+        call z%open(fixture('bad/bad_crc.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'open'); if (allocated(error)) return
+        call z%extract('hello.txt', to_file=scratch('keep.txt'), stat=ist)
+        call z%close()
+        call check(error, ist, ZIP_ERR_CRC, 'CRC error'); if (allocated(error)) return
+        open(newunit=iunit, file=scratch('keep.txt'), status='old', access='stream', form='unformatted')
+        read(iunit) before
+        close(iunit)
+        call check(error, before, 'original', 'existing file was changed')
+        if (allocated(error)) return
+        call check(error, .not. zip_file_exists(scratch('keep.txt')//'.zip-fortran-tmp'), 'temporary file left behind')
+    end subroutine test_keeps_existing
 
 end module test_read

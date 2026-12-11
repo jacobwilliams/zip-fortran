@@ -5,7 +5,7 @@ module zip_fortran
     use zip_kinds, only: zip_method_stored, zip_method_deflated
     use zip_errors, only: zip_error, zip_error_name, &
                           ZIP_OK, ZIP_ERR_IO, ZIP_ERR_NOT_ZIP, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, &
-                          ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT
+                          ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT, ZIP_ERR_UNSAFE_PATH
     use zip_format, only: zip_datetime
     use zip_crc32, only: crc32_update, crc32_string
     use zip_archives, only: zip_archive, zip_entry
@@ -20,7 +20,7 @@ module zip_fortran
     public :: zip_method_stored, zip_method_deflated
     ! error codes
     public :: ZIP_OK, ZIP_ERR_IO, ZIP_ERR_NOT_ZIP, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, &
-              ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT
+              ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT, ZIP_ERR_UNSAFE_PATH
     public :: zip_error_name
     ! checksums
     public :: crc32_update, crc32_string

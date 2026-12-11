@@ -16,6 +16,7 @@ module zip_errors
     integer, parameter, public :: ZIP_ERR_NOT_FOUND   = 6  !! no entry with that name or index
     integer, parameter, public :: ZIP_ERR_ARGUMENT    = 7  !! invalid argument, or archive in the wrong state
     integer, parameter, public :: ZIP_ERR_LIMIT       = 8  !! a safety limit was exceeded
+    integer, parameter, public :: ZIP_ERR_UNSAFE_PATH = 9  !! entry name would write outside the target directory
 
     type, public :: zip_error
         integer :: code = ZIP_OK
@@ -67,6 +68,7 @@ contains
         case (ZIP_ERR_NOT_FOUND);   name = 'entry not found'
         case (ZIP_ERR_ARGUMENT);    name = 'invalid argument'
         case (ZIP_ERR_LIMIT);       name = 'safety limit exceeded'
+        case (ZIP_ERR_UNSAFE_PATH); name = 'unsafe entry name'
         case default;               name = 'unknown error'
         end select
     end function zip_error_name
