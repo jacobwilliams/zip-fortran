@@ -117,7 +117,7 @@ contains
             if (err%ok()) call flush_block(.true.)
         end if
         if (err%ok()) then
-            if (bitcnt > 0) call put_bits(0, 8 - bitcnt)
+            call align_bits()
             call flush_out()
         end if
 
@@ -153,28 +153,50 @@ contains
             integer, intent(in) :: n  !! number of bits (0..16)
             bitbuf = ior(bitbuf, shiftl(int(value, int64), bitcnt))
             bitcnt = bitcnt + n
+            if (bitcnt < 32) return
+            ! Four whole bytes at a time; at most 47 bits are ever buffered.
+            if (out_n + 4 > out_size) call flush_out()
+            outbuf(out_n + 1) = to_int8(int(iand(bitbuf, 255_int64), int32))
+            outbuf(out_n + 2) = to_int8(int(iand(shiftr(bitbuf, 8), 255_int64), int32))
+            outbuf(out_n + 3) = to_int8(int(iand(shiftr(bitbuf, 16), 255_int64), int32))
+            outbuf(out_n + 4) = to_int8(int(iand(shiftr(bitbuf, 24), 255_int64), int32))
+            out_n = out_n + 4
+            bitbuf = shiftr(bitbuf, 32)
+            bitcnt = bitcnt - 32
+        end subroutine put_bits
+
+        !> Pad the bit buffer with zeros to a byte boundary and write it out.
+        subroutine align_bits()
+            if (iand(bitcnt, 7) /= 0) bitcnt = bitcnt + 8 - iand(bitcnt, 7)
             do while (bitcnt >= 8)
                 call out_byte(int(iand(bitbuf, 255_int64)))
                 bitbuf = shiftr(bitbuf, 8)
                 bitcnt = bitcnt - 8
             end do
-        end subroutine put_bits
+        end subroutine align_bits
 
         !> Write stored blocks holding `data` (split at 65535 bytes).
         subroutine put_stored(data, last)
             integer(int8), intent(in) :: data(:)  !! raw bytes
             logical, intent(in) :: last  !! whether the final block of the stream ends here
-            integer :: p, n, k
+            integer :: p, n, k, m
             p = 1
             do
                 n = min(max_stored, size(data) - p + 1)
                 call put_bits(merge(1, 0, last .and. p + n > size(data)), 1)
                 call put_bits(0, 2)
-                if (bitcnt > 0) call put_bits(0, 8 - bitcnt)
-                call put_bits(n, 16)
-                call put_bits(ieor(n, 65535), 16)
-                do k = p, p + n - 1
-                    call out_byte(u(data(k)))
+                call align_bits()
+                call out_byte(iand(n, 255))
+                call out_byte(shiftr(n, 8))
+                call out_byte(iand(ieor(n, 65535), 255))
+                call out_byte(shiftr(ieor(n, 65535), 8))
+                k = p
+                do while (k < p + n)
+                    if (out_n == out_size) call flush_out()
+                    m = min(p + n - k, out_size - out_n)
+                    outbuf(out_n + 1 : out_n + m) = data(k : k + m - 1)
+                    out_n = out_n + m
+                    k = k + m
                 end do
                 p = p + n
                 if (p > size(data)) exit
@@ -234,21 +256,22 @@ contains
         end subroutine fill_window
 
         !> Move the upper half of the window down and rebase all positions.
+        !> (Plain loops: a slice assignment within one array, or `where`,
+        !> can go through a temporary.)
         subroutine slide()
-            win(0:wsize - 1) = win(wsize:2 * wsize - 1)
+            integer :: k
+            do k = 0, wsize - 1
+                win(k) = win(k + wsize)
+            end do
             match_start = match_start - wsize
             strstart = strstart - wsize
             block_start = block_start - wsize
-            where (head >= wsize)
-                head = head - wsize
-            elsewhere
-                head = -1
-            end where
-            where (prev >= wsize)
-                prev = prev - wsize
-            elsewhere
-                prev = -1
-            end where
+            do k = 0, hash_size - 1
+                head(k) = merge(head(k) - wsize, -1_int32, head(k) >= wsize)
+            end do
+            do k = 0, wsize - 1
+                prev(k) = merge(prev(k) - wsize, -1_int32, prev(k) >= wsize)
+            end do
         end subroutine slide
 
         !> Add the string starting at `pos` to the hash chains; return the
@@ -265,36 +288,12 @@ contains
         !> `cur`; sets match_start. Returns at most `lookahead`.
         integer function longest_match(cur_in)
             integer, intent(in) :: cur_in  !! first candidate position
-            integer :: cur, chain_len, nice_len, max_len, best, limit, m, l
-            cur = cur_in
+            integer :: chain_len
             chain_len = chain
             if (prev_length >= good) chain_len = shiftr(chain_len, 2)
-            nice_len = min(nice, lookahead)
-            max_len = min(max_match, lookahead)
-            best = prev_length
-            limit = strstart - max_dist
-            do
-                if (best >= max_len) exit
-                if (cur < 0 .or. cur <= limit .or. cur >= strstart) exit
-                m = cur
-                if (win(m + best) == win(strstart + best) .and. win(m) == win(strstart) .and. &
-                    win(m + 1) == win(strstart + 1)) then
-                    l = 2
-                    do while (l < max_len)
-                        if (win(m + l) /= win(strstart + l)) exit
-                        l = l + 1
-                    end do
-                    if (l > best) then
-                        match_start = cur
-                        best = l
-                        if (l >= nice_len) exit
-                    end if
-                end if
-                cur = prev(iand(cur, wmask))
-                chain_len = chain_len - 1
-                if (chain_len == 0) exit
-            end do
-            longest_match = min(best, lookahead)
+            call find_match(win, prev, strstart, cur_in, prev_length, min(nice, lookahead), &
+                            min(max_match, lookahead), chain_len, longest_match, match_start)
+            longest_match = min(longest_match, lookahead)
         end function longest_match
 
         ! ------------------------------------------------------------------
@@ -554,6 +553,54 @@ contains
         end subroutine put_symbols
 
     end subroutine deflate
+
+    !> Follow a hash chain looking for the longest match for the string at
+    !> `s` (zlib's longest_match). A module procedure with explicit arguments,
+    !> so the compiler knows nothing else changes the window meanwhile.
+    pure subroutine find_match(win, prev, s, cur_in, prev_length, nice_len, max_len, chain_in, best, match_start)
+        integer(int8), intent(in), contiguous :: win(0:)  !! the sliding window
+        integer(int32), intent(in), contiguous :: prev(0:)  !! hash chain links
+        integer, intent(in) :: s  !! position of the string to match
+        integer, intent(in) :: cur_in  !! first candidate position
+        integer, intent(in) :: prev_length  !! length to beat
+        integer, intent(in) :: nice_len  !! stop once a match this long is found
+        integer, intent(in) :: max_len  !! longest match allowed
+        integer, intent(in) :: chain_in  !! most candidates to try
+        integer, intent(out) :: best  !! length of the longest match found (prev_length if none longer)
+        integer, intent(inout) :: match_start  !! set to the position of a longer match, if one is found
+        integer :: cur, chain_len, limit, l
+        integer(int8) :: scan_end, scan_end1
+        cur = cur_in
+        chain_len = chain_in
+        best = prev_length
+        if (best >= max_len) return
+        limit = s - max_dist
+        scan_end1 = win(s + best - 1)
+        scan_end = win(s + best)
+        do
+            if (cur < 0 .or. cur <= limit .or. cur >= s) exit
+            ! A longer match must agree at positions best and best-1: test those first.
+            if (win(cur + best) == scan_end) then
+                if (win(cur + best - 1) == scan_end1 .and. win(cur) == win(s) .and. win(cur + 1) == win(s + 1)) then
+                    l = 2
+                    do while (l < max_len)
+                        if (win(cur + l) /= win(s + l)) exit
+                        l = l + 1
+                    end do
+                    if (l > best) then
+                        match_start = cur
+                        best = l
+                        if (l >= nice_len .or. l >= max_len) exit
+                        scan_end1 = win(s + best - 1)
+                        scan_end = win(s + best)
+                    end if
+                end if
+            end if
+            cur = prev(iand(cur, wmask))
+            chain_len = chain_len - 1
+            if (chain_len == 0) exit
+        end do
+    end subroutine find_match
 
     !> Make sure at least two symbols have a nonzero frequency.
     pure subroutine ensure_two(freq)

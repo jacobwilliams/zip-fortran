@@ -35,7 +35,28 @@ jobs:
         run: pixi run test-release
 
       - name: Run zipf
-        run: pixi run run
+        run: pixi run run --version
 
       - name: Interoperability (Python zipfile, zlib sizes)
         run: pixi run -e py interop
+
+  docs:
+    name: API docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.80.0
+          locked: true
+          cache: true
+          environments: docs
+
+      - name: Build FORD documentation
+        run: pixi run -e docs docs
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: api-docs
+          path: build/doc

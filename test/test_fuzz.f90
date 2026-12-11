@@ -86,7 +86,7 @@ contains
         integer :: k, n, ist, n_ok
         character(len=:), allocatable :: path
 
-        call zip_make_dir('test/tmp', ist)
+        call zip_make_dir('build/tmp', ist)
         path = scratch('fuzz.zip')
         do k = 1, size(bases)
             orig = read_file_bytes(fixture(trim(bases(k))))
@@ -111,7 +111,7 @@ contains
         integer :: k, p, v, ist
         character(len=:), allocatable :: path
 
-        call zip_make_dir('test/tmp', ist)
+        call zip_make_dir('build/tmp', ist)
         path = scratch('fuzz.zip')
         do k = 1, size(bases)
             orig = read_file_bytes(fixture(trim(bases(k))))

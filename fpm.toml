@@ -30,3 +30,9 @@ test-drive.tag = "v0.6.1"
 name = "interop_write"
 source-dir = "example"
 main = "interop_write.f90"
+
+# Benchmark of the public API (pixi run -e py bench).
+[[example]]
+name = "bench"
+source-dir = "example"
+main = "bench.f90"

@@ -9,7 +9,7 @@ module test_os
     public :: collect_os_tests
 
     !> Scratch area, relative to the directory fpm runs tests from (gitignored).
-    character(len=*), parameter :: tmp = 'test/tmp'
+    character(len=*), parameter :: tmp = 'build/tmp'
 
 contains
 

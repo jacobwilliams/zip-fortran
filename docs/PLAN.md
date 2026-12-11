@@ -28,11 +28,12 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phases 0 to 5 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Phases 0 to 6 are done** (v0.1.0). The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
 - New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed sizes match zlib's at every level.
 - Existing archives can be modified (mode `'a'`): entries can be added, removed, renamed, or extracted and removed, and the changes committed safely.
 - ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
+- The `zipf` command-line tool lists, tests, extracts, prints, creates, adds to, deletes from and renames in archives. API docs build with FORD (`pixi run -e docs docs`). The README has usage examples, and `pixi run -e py bench` measures speed against zlib and Info-ZIP.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
@@ -141,9 +142,9 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_archives` | The `zip_archive` and `zip_entry` types: the main API |
 | `zip_fortran` | Public module that re-exports the user-facing API |
 
-**Command-line tool:** `app/zipf.f90`, with the commands `zipf l|t|x|a|d|r file.zip [args]`
-(list, test, extract, add, delete, rename). It is useful in its own right and for
-interoperability tests.
+**Command-line tool:** `app/zipf.f90`, with the commands `zipf l|t|x|p|c|a|d|r ARCHIVE [args]`
+(list, test, extract, print, create, add, delete, rename). It is useful in its own right, and
+`check_interop.py` tests it. It exits with status 1 on errors and 2 on usage errors.
 
 ## Public API (draft)
 
@@ -240,7 +241,8 @@ Options:
 | `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level, a forced-ZIP64 archive and a 70,000-entry archive. `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python also writes archives (comments, extra field, data descriptors, ZIP64) that zip-fortran then modifies (remove, rename, extract and remove, add) and Python checks. Reading Python-written archives is covered by the committed fixtures |
 | `interop-large` | `interop` plus a ZIP64 archive over 4 GiB, with an entry past the 4 GiB offset (about 4.5 GB of disk, about 30 s) |
 | `test-large` | `test-release` plus the opt-in over-4-GiB ZIP64 round trip (`ZIP_LARGE_TESTS=1`; about 4.5 GB of disk, about 20 s) |
-| `bench` | Throughput against `zip`/`unzip` and Python `zipfile` |
+| `bench` | `pixi run -e py bench`: `example/bench.f90` times CRC-32, writing, testing and extracting a 40 MB corpus at levels 1, 6 and 9. `test/bench/bench.py` builds the corpus in `build/tmp/bench` and compares the results with Python's zlib and `zipfile`, and with Info-ZIP `zip`/`unzip` if present |
+| `docs` | `pixi run -e docs docs`: FORD API documentation from `ford.md` into `build/doc` |
 
 ### Test suites (`test/`)
 - **CRC-32:** known values (`"123456789"` gives `CBF43926`) and empty input.
@@ -284,16 +286,16 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-la
 | **3** ✅ | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
 | **4** ✅ | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
 | **5** ✅ | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
-| **6** | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
+| **6** ✅ | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
 
 Phases 2 and 3 are the bulk of the work and the riskiest: they are the
 hand-written compression code. Build them test-first against the RFC 1951 cases and Python output.
 
 ## Performance targets
 
-- Inflate throughput within 2–3× of zlib. Measured: 2.4× zlib's time, CRC included, on 120 MB of mixed text and random data.
-- CRC-32 above 1 GB/s with slicing-by-8 at `-O3`.
-- Deflate within about 10% of zlib's compressed size. Measured: equal to zlib, to within a few bytes, at every level from 1 to 9 on 4.5 MB of text, CSV, source code and binary data. Writing all ten levels takes about 1.45× zlib's time, CRC included.
+- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.3–1.45× zlib's time, about 470 MB/s. Before tuning it was 2.2×.
+- CRC-32 above 1 GB/s with slicing-by-8 at `-O3`. Measured: about 3 GB/s. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
+- Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes about 1.2× zlib's time at each level (127, 29 and 16 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
 
@@ -340,6 +342,12 @@ Lessons from implementation that aren't obvious from the code:
 - **`achar(i)` is only defined for 0–127** and gfortran warns (`-Wsurprising`) above that. Build UTF-8 bytes with `char(i)`.
 - **fpm examples need `[[example]]` entries** because `auto-examples` is off. Programs under `test/` would be run as tests, so the interop writer lives in `example/`.
 - **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
+
+- **No same-array slice copies or `where` in hot loops.** gfortran makes a temporary copy for `win(a:b) = win(c:d)` and for `where` on the same array, which made the deflate window slide, the hash-chain rebase and the inflate match copy several times slower. Plain `do` loops (which also give the byte-by-byte semantics an overlapping match copy needs) fixed it.
+- **Hot-path details that mattered** (Phase 6): the deflate bit writer stores 4 bytes at a time; the match search is a module-level `pure` routine on contiguous arrays that checks the match's last bytes first; inflate decodes short literal/length codes inline and tests a local `failed` flag instead of calling `err%ok()` per symbol.
+- **Profiling on macOS:** `sample PID SECONDS -f out.txt` on the binary itself, started from `pixi run bash -c '...'` so the pixi wrapper isn't what gets sampled. The "Sort by top of stack" section is the useful part.
+- **Scratch files live in `build/tmp`**, not `test/tmp`: fpm compiles every `.f90` under `test/`, so an extracted source file there broke the build.
+- **FORD needs `dot -c` in the pixi env.** Conda's graphviz registers its layout plugins in a post-link script that pixi doesn't run, so the `docs` task runs `dot -c` first. FORD also reads `word:` at the start of a doc comment as a metadata key.
 
 ## Coding conventions
 

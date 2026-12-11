@@ -142,7 +142,7 @@ contains
         type(zip_archive) :: z
         integer :: ist
         character(len=:), allocatable :: msg
-        call zip_make_dir('test/tmp', ist)
+        call zip_make_dir('build/tmp', ist)
         call open_ok(z, 'stored.zip', error); if (allocated(error)) return
         call z%extract('dir/sub/big.bin', to_file=scratch('big.bin'), stat=ist, errmsg=msg)
         if (ist /= ZIP_OK) then
@@ -461,7 +461,7 @@ contains
         type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer :: ist
-        call zip_make_dir('test/tmp', ist)
+        call zip_make_dir('build/tmp', ist)
         call z%open(fixture('bad/bad_crc.zip'), stat=ist)
         call check(error, ist, ZIP_OK, 'open'); if (allocated(error)) return
         call z%extract('hello.txt', to_file=scratch('bad_crc.txt'), stat=ist)
@@ -476,7 +476,7 @@ contains
         type(zip_archive) :: z
         integer :: ist, iunit
         character(len=8) :: before
-        call zip_make_dir('test/tmp', ist)
+        call zip_make_dir('build/tmp', ist)
         open(newunit=iunit, file=scratch('keep.txt'), status='replace', access='stream', form='unformatted')
         write(iunit) 'original'
         close(iunit)

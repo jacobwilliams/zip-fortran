@@ -1,4 +1,4 @@
-!> zip-fortran: read and write ZIP archives in pure modern Fortran.
+!> Public module of zip-fortran, for reading and writing ZIP archives in pure modern Fortran.
 !>
 !> This is the public module. Users should only need `use zip_fortran`.
 module zip_fortran

@@ -2,7 +2,7 @@
 
 Run from the repository root with:  pixi run -e py interop
 
-1. Generates input files (text, CSV, random bytes) under test/tmp/interop/.
+1. Generates input files (text, CSV, random bytes) under build/tmp/interop/.
 2. Runs example/interop_write.f90, which writes level0.zip .. level9.zip
    containing those inputs and the library's own sources, zip64.zip (the
    same with ZIP64 records forced) and many.zip (70000 entries, which
@@ -14,6 +14,7 @@ Run from the repository root with:  pixi run -e py interop
 5. Writes archives with Python (entry comments, an extra field, CP437
    names, data descriptors, ZIP64), has zip-fortran modify them in place
    (remove, rename, extract and remove, add) and checks the result.
+6. Runs every zipf command and checks its effect with Python.
 
 With ZIP_LARGE_TESTS=1 it also writes and checks large.zip: entries over
 4 GiB, stored and deflated, and an entry at an offset past 4 GiB (about
@@ -32,7 +33,7 @@ import sys
 import zipfile
 import zlib
 
-OUT = pathlib.Path("test/tmp/interop")
+OUT = pathlib.Path("build/tmp/interop")
 TOLERANCE = 1.10
 UTF8_NAME = "extras/naïve café.txt"
 
@@ -176,7 +177,7 @@ MODIFY_BASE = [  # (name, data, comment)
     ("rename_me.txt", b"to be renamed\n" * 100, b"renamed comment"),
     ("extract_me.txt", b"extract me\n", b""),
     ("keep2.bin", bytes(range(256)) * 40, b""),
-    ("caf\u00e9.txt", b"utf-8 name\n", b"caf\u00e9 comment"),
+    ("caf\u00e9.txt", b"utf-8 name\n", "caf\u00e9 comment".encode()),
 ]
 EXTRA = b"UT\x05\x00\x01\x00\x00\x00\x60"   # extended timestamp (0x5455)
 
@@ -241,6 +242,54 @@ def check_modified(path, flavour):
             fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
 
 
+def zipf(fpm, *args, ok=True):
+    r = subprocess.run([fpm, "run", "--profile", "release", "zipf", "--", *args],
+                       capture_output=True)
+    if ok and r.returncode != 0:
+        fail(f"zipf {' '.join(args)}: exit {r.returncode}: {r.stderr.decode(errors='replace')}")
+    return r
+
+
+def check_cli(fpm, files):
+    arc = (OUT / "cli.zip").as_posix()
+    some = files[:4]
+    zipf(fpm, "c", arc, "-9", *some)
+    with zipfile.ZipFile(arc) as zf:
+        if zf.namelist() != some or zf.testzip() is not None:
+            fail(f"zipf c: {zf.namelist()}")
+    listing = zipf(fpm, "l", arc).stdout.decode()
+    if not all(name in listing for name in some) or f"{len(some)} entries" not in listing:
+        fail(f"zipf l: {listing}")
+    if b"OK" not in zipf(fpm, "t", arc).stdout:
+        fail("zipf t")
+    if zipf(fpm, "p", arc, some[0]).stdout != pathlib.Path(some[0]).read_bytes():
+        fail("zipf p: output differs")
+    out = OUT / "cli_out"
+    zipf(fpm, "x", arc, "-d", out.as_posix())
+    for name in some:
+        if (out / name).read_bytes() != pathlib.Path(name).read_bytes():
+            fail(f"zipf x: {name}")
+    zipf(fpm, "a", arc, "-0", "LICENSE")
+    zipf(fpm, "r", arc, some[1], "renamed.bin")
+    zipf(fpm, "d", arc, some[2])
+    with zipfile.ZipFile(arc) as zf:
+        expected = [some[0], "renamed.bin", some[3], "LICENSE"]
+        if zf.namelist() != expected or zf.testzip() is not None:
+            fail(f"zipf a/r/d: {zf.namelist()}")
+        elif zf.getinfo("LICENSE").compress_type != zipfile.ZIP_STORED:
+            fail("zipf a -0: not stored")
+        elif zf.read("renamed.bin") != pathlib.Path(some[1]).read_bytes():
+            fail("zipf r: contents")
+    if zipf(fpm, "d", arc, "no-such-entry", ok=False).returncode != 1:
+        fail("zipf d of a missing entry should exit 1")
+    if zipf(fpm, "bogus", arc, ok=False).returncode != 2:
+        fail("zipf with an unknown command should exit 2")
+    with zipfile.ZipFile(arc) as zf:
+        if len(zf.namelist()) != 4:
+            fail("failed zipf d changed the archive")
+    print("zipf commands: checked")
+
+
 def check_large(fpm):
     subprocess.run([fpm, "run", "--profile", "release", "--example", "interop_write", "--",
                     "--large", OUT.as_posix()], check=True)
@@ -299,6 +348,7 @@ def main():
                         "--modify", path.as_posix()], check=True)
         check_modified(path, flavour)
     print("Python archives modified by zip-fortran (plain, data descriptors, ZIP64): checked")
+    check_cli(fpm, files)
     if os.environ.get("ZIP_LARGE_TESTS") == "1":
         check_large(fpm)
 

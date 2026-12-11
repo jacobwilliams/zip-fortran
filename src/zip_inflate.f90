@@ -51,6 +51,7 @@ contains
         integer(int8), allocatable :: inbuf(:), win(:)
         integer :: in_pos, in_len
         logical :: in_eof
+        logical :: failed  ! set by fail(); cheaper to test than err%ok() per symbol
         integer(int64) :: bitbuf
         integer :: bitcnt, padded
         integer(int64) :: total, flushed
@@ -62,6 +63,7 @@ contains
         in_pos = 1
         in_len = 0
         in_eof = .false.
+        failed = .false.
         bitbuf = 0
         bitcnt = 0
         padded = 0
@@ -97,12 +99,14 @@ contains
         !> Record a decoding error (only the first one is kept).
         subroutine fail(message)
             character(len=*), intent(in) :: message  !! what is wrong with the data
+            failed = .true.
             if (err%ok()) call err%set(ZIP_ERR_FORMAT, 'invalid deflate data: '//message)
         end subroutine fail
 
-        !> Ensure at least n bits are buffered (n <= 32). Past the end of
-        !> the input, zero bits are supplied but counted in `padded`, so that
-        !> consuming them can be detected as truncation.
+        !> Ensure at least n bits are buffered (n <= 32). The buffer is topped
+        !> up to at least 57 bits at a time, so most calls return at once.
+        !> Past the end of the input, zero bits are supplied but counted in
+        !> `padded`, so that consuming them can be detected as truncation.
         subroutine need(n)
             integer, intent(in) :: n  !! number of bits required
             do while (bitcnt < n)
@@ -115,12 +119,15 @@ contains
                     end if
                 end if
                 if (in_pos <= in_len) then
-                    bitbuf = ior(bitbuf, shiftl(iand(int(inbuf(in_pos), int64), 255_int64), bitcnt))
-                    in_pos = in_pos + 1
+                    do while (bitcnt <= 56 .and. in_pos <= in_len)
+                        bitbuf = ior(bitbuf, shiftl(iand(int(inbuf(in_pos), int64), 255_int64), bitcnt))
+                        in_pos = in_pos + 1
+                        bitcnt = bitcnt + 8
+                    end do
                 else
                     padded = padded + 8
+                    bitcnt = bitcnt + 8
                 end if
-                bitcnt = bitcnt + 8
             end do
         end subroutine need
 
@@ -130,7 +137,7 @@ contains
             if (n > bitcnt - padded) call fail('unexpected end of data')
             bitbuf = shiftr(bitbuf, n)
             bitcnt = bitcnt - n
-            padded = max(0, min(padded, bitcnt))
+            if (padded > bitcnt) padded = max(bitcnt, 0)
         end subroutine drop
 
         !> Next n bits of input as an unsigned integer (n <= 16).
@@ -200,8 +207,10 @@ contains
         end subroutine flush
 
         !> Block type 0: LEN, NLEN and raw bytes, starting on a byte boundary.
+        !> Bytes already in the bit buffer are taken first; the rest are
+        !> copied straight from the input buffer in slices.
         subroutine stored_block()
-            integer :: n, nlen, k
+            integer :: n, nlen, k, s
             call drop(mod(bitcnt, 8))
             n = getbits(16)
             nlen = getbits(16)
@@ -210,10 +219,35 @@ contains
                 call fail('stored block length check failed')
                 return
             end if
-            do k = 1, n
+            do while (n > 0 .and. bitcnt >= 8)
                 call put_byte(getbits(8))
                 if (.not. err%ok()) return
-                if (total - flushed >= max_dist) call flush()
+                n = n - 1
+            end do
+            do while (n > 0)
+                if (total - flushed >= max_dist) then
+                    call flush()
+                    if (.not. err%ok()) return
+                end if
+                if (in_pos > in_len) then
+                    if (.not. in_eof) then
+                        call source%read(inbuf, in_len, err)
+                        in_pos = 1
+                        if (.not. err%ok()) return
+                    end if
+                    if (in_eof .or. in_len == 0) then
+                        in_eof = .true.
+                        in_len = 0
+                        call fail('unexpected end of data')
+                        return
+                    end if
+                end if
+                s = int(iand(total, win_mask))
+                k = min(n, in_len - in_pos + 1, win_size - s, max_dist - int(total - flushed))
+                win(s : s + k - 1) = inbuf(in_pos : in_pos + k - 1)
+                in_pos = in_pos + k
+                total = total + k
+                n = n - k
             end do
         end subroutine stored_block
 
@@ -221,10 +255,18 @@ contains
         subroutine codes_block(lc, dc)
             type(huffman), intent(in) :: lc  !! literal/length code
             type(huffman), intent(in) :: dc  !! distance code
-            integer :: sym, length, dsym, d, k
+            integer :: sym, length, dsym, d, k, s, src, e
             do
-                sym = decode(lc)
-                if (.not. err%ok()) return
+                ! Fast path for codes of up to fast_bits bits, inlined here.
+                if (bitcnt < max_bits) call need(max_bits)
+                e = lc%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
+                if (e /= 0) then
+                    call drop(iand(e, 15))
+                    sym = shiftr(e, 4)
+                else
+                    sym = decode(lc)
+                end if
+                if (failed) return
                 if (sym < 256) then
                     call put_byte(sym)
                 else if (sym == 256) then
@@ -236,21 +278,33 @@ contains
                     end if
                     length = len_base(sym) + getbits(len_extra(sym))
                     dsym = decode(dc)
-                    if (.not. err%ok()) return
+                    if (failed) return
                     if (dsym > 29) then
                         call fail('invalid distance symbol')
                         return
                     end if
                     d = dist_base(dsym) + getbits(dist_extra(dsym))
-                    if (.not. err%ok()) return
+                    if (failed) return
                     if (d > total) then
                         call fail('distance too far back')
                         return
                     end if
-                    do k = 1, length
-                        win(iand(total, win_mask)) = win(iand(total - d, win_mask))
-                        total = total + 1
-                    end do
+                    s = int(iand(total, win_mask))
+                    src = int(iand(total - d, win_mask))
+                    if (s + length <= win_size .and. src + length <= win_size) then
+                        ! No wrap-around: index directly. (Copying forward byte by
+                        ! byte also handles overlapping runs; a slice assignment
+                        ! would go through a temporary.)
+                        do k = 0, length - 1
+                            win(s + k) = win(src + k)
+                        end do
+                        total = total + length
+                    else
+                        do k = 1, length
+                            win(iand(total, win_mask)) = win(iand(total - d, win_mask))
+                            total = total + 1
+                        end do
+                    end if
                 end if
                 if (total - flushed >= max_dist) then
                     call flush()

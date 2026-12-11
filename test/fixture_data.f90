@@ -10,7 +10,7 @@ module fixture_data
     public :: hello_text, binary_data, big_data, utf8_name, utf8_text
 
     character(len=*), parameter :: fixture_dir = 'test/fixtures/'
-    character(len=*), parameter :: scratch_dir = 'test/tmp/'
+    character(len=*), parameter :: scratch_dir = 'build/tmp/'
 
 contains
 
@@ -23,7 +23,7 @@ contains
 
     !> Path in the (gitignored) scratch directory.
     pure function scratch(name) result(path)
-        character(len=*), intent(in) :: name  !! file name inside test/tmp/
+        character(len=*), intent(in) :: name  !! file name inside build/tmp/
         character(len=:), allocatable :: path
         path = scratch_dir//name
     end function scratch

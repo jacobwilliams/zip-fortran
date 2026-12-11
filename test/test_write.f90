@@ -318,7 +318,7 @@ contains
 
         call z%open(scratch('w_file.zip'))
         call check(error, z%count(), 2, 'count'); if (allocated(error)) return
-        call check(error, z%has_entry('test/tmp/w_src.txt'), 'default name'); if (allocated(error)) return
+        call check(error, z%has_entry('build/tmp/w_src.txt'), 'default name'); if (allocated(error)) return
         call z%extract('renamed/copy.txt', to_string=s, stat=ist)
         call check(error, ist, ZIP_OK, 'extract'); if (allocated(error)) return
         call check(error, s, 'file contents'//achar(10), 'contents'); if (allocated(error)) return
