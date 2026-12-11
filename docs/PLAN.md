@@ -28,9 +28,10 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phases 0 to 3 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Phases 0 to 4 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
 - New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed sizes match zlib's at every level.
+- ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
@@ -97,7 +98,10 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 - A failed entry leaves the write position where it was, so the next entry overwrites it. Standard Fortran can't truncate a file, so if anything was written past the final end of the archive, `close` copies the good prefix to a fresh file.
 - Entries record "made by Unix", with modes 0644 for files and 0755 for directories. The UTF-8 flag is set when a name has any non-ASCII byte.
 - Names are normalized and checked with the same rules as extraction: `\` becomes `/`, `.` and empty parts are dropped, and `..`, absolute paths, drive letters and control characters are refused. Duplicate names are refused.
-- More than 65,535 entries, or any size or offset at or beyond 4 GiB, gives `ZIP_ERR_UNSUPPORTED` until ZIP64 (Phase 4).
+- **ZIP64 when needed:**
+  - **Central header:** a ZIP64 extra field holds whichever of the sizes and the local header offset is 4 GiB or more. With `force_zip64`, it holds all three.
+  - **End of archive:** a ZIP64 end record and locator are written for 65,535 entries or more, or a central directory size or offset of 4 GiB or more. Fields that don't fit in the ordinary end record are set to their maximum.
+  - **Local header:** its size must be fixed before the data is written, so it carries ZIP64 sizes when the input is within 4 MiB of 4 GiB. That margin is safe because deflate output is never more than 0.1% larger than its input. Input sizes are always known, since they come from a file or an array. These entries are version 4.5.
 
 ### 7. Modifying archives
 - Edits (removing or renaming entries, extracting with removal, adding to an existing archive) are queued, then applied when the archive is closed (or when `commit()` is called).
@@ -140,6 +144,7 @@ character(len=256) :: msg
 
 ! open: mode = 'r' (read), 'w' (create/overwrite), 'a' (modify)
 call z%open('data.zip', mode='r', stat=ist, errmsg=msg)
+call z%open('new.zip', mode='w', force_zip64=.true.)   ! ZIP64 records even when not needed (done)
 
 ! inspect
 do i = 1, z%count()
@@ -219,6 +224,8 @@ Options:
 | `test-release` | `fpm test --profile release` |
 | `fixtures` | Regenerate the fixture archives with Python (`pixi run -e py fixtures`) |
 | `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level; `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python-written archives are covered by the committed fixtures |
+| `interop-large` | `interop` plus a ZIP64 archive over 4 GiB, with an entry past the 4 GiB offset (about 4.5 GB of disk, about 30 s) |
+| `test-large` | `test-release` plus the opt-in over-4-GiB ZIP64 round trip (`ZIP_LARGE_TESTS=1`; about 4.5 GB of disk, about 20 s) |
 | `bench` | Throughput against `zip`/`unzip` and Python `zipfile` |
 
 ### Test suites (`test/`)
@@ -234,7 +241,11 @@ Options:
 - **Malformed archives:** truncated, bad signatures, bad offsets, bad CRC, path traversal, zip bombs.
 - **Modify:** remove, rename, extract with removal (single entries and all entries) and append. The rewritten archive must verify in both Fortran and Python. A simulated failure part-way through must leave the original intact. A failed extraction must leave its entry in the archive.
 - **OS layer:** mkdir (nested and already existing), replacing an existing archive, delete, copy. These run on all 3 operating systems in CI.
-- **Large files** (opt-in, not run in CI): entries over 4 GB and archives with more than 65,535 entries.
+- **ZIP64:**
+  - **Fixtures:** Python's `zipfile`, with its ZIP64 limits patched to zero, writes ZIP64 extra fields, the ZIP64 end record and locator into small archives (`zip64.zip`, and `zip64_prefixed.zip` for the self-extractor offset correction).
+  - **Malformed:** 8 ZIP64 cases.
+  - **Writing:** `force_zip64` round trips, and 70,000 entries (in the normal suite and in interop).
+  - **Large files** (opt-in, not run in CI: `pixi run test-large`, `pixi run -e py interop-large`): stored and deflated entries over 4 GiB, and an entry at an offset past 4 GiB. A sparse input file avoids writing 4 GB of input.
 
 ### Continuous integration
 A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-latest) using
@@ -248,7 +259,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-la
 | **1** ✅ | `zip_kinds`, `zip_errors`, `zip_bytes`, `zip_crc32`, `zip_format`, `zip_archives`; read-only access to **stored** entries; listing; malformed-archive and fuzz tests | Lists and extracts stored archives made by Python |
 | **2** ✅ | `zip_stream`, `zip_inflate`; extract to file, directory, string or bytes; `extract_all`; `zip_path` (CP437, zip slip); safety limits; overlap check | Reads every fixture; malformed-archive suite and fuzzing never crash |
 | **3** ✅ | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
-| **4** | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
+| **4** ✅ | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
 | **5** | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
 | **6** | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
 
@@ -275,6 +286,8 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Timestamps | Current time by default, or `mtime=` supplied by the caller. No C call to read a file's modification time. |
 | Deflate design | zlib's: hash chains, zlib's per-level parameters, lazy matching from level 4, 16K-symbol blocks, each written stored, fixed or dynamic, whichever is smallest |
 | Incompressible entries | Stored, never larger than the input |
+| ZIP64 | Automatic, only where needed (like Info-ZIP and Python); `force_zip64` for readers or tests that want it. The ZIP64 end record is looked for where the locator says, then where it must be if data was prepended. |
+| Central directory size | Read into memory whole, so limited to 2 GiB (over 30 million entries); larger is `ZIP_ERR_UNSUPPORTED` |
 
 ## References
 
@@ -295,6 +308,8 @@ Lessons from implementation that aren't obvious from the code:
 - **Codecs stream through abstract sources and sinks.** `inflate` takes a `class(byte_source)` and a `class(byte_sink)`. The archive's `entry_sink` checks size and CRC and routes the data to a file, memory or nowhere. There are no callbacks or resumable state machines, and tests can decode raw streams from memory.
 - **Extraction writes `<dest>.zip-fortran-tmp`**, then replaces the destination only after the size and CRC check out.
 - **Never pass one variable as both an `intent(in)` argument and an `intent(out)` allocatable.** The `intent(out)` deallocates it on entry, so the input is gone before it is read (found in `add_file`).
+- **Python can write tiny ZIP64 fixtures:** set `zipfile.ZIP64_LIMIT` and `zipfile.ZIP_FILECOUNT_LIMIT` to 0, and write each entry with `open(..., 'w', force_zip64=True)`. Otherwise `writestr` refuses even empty entries.
+- **gfortran's `-Winteger-division`** flags constant expressions like `max_u32 / 1024`. Write the resulting constant instead.
 - **Fortran can't truncate a file.** When a failed or re-stored entry left bytes past the end, the writer copies the good prefix to a new file instead.
 - **`achar(i)` is only defined for 0–127** and gfortran warns (`-Wsurprising`) above that. Build UTF-8 bytes with `char(i)`.
 - **fpm examples need `[[example]]` entries** because `auto-examples` is off. Programs under `test/` would be run as tests, so the interop writer lives in `example/`.

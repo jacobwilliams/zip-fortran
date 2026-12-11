@@ -14,6 +14,7 @@ pixi run test           # test suite, debug
 pixi run test-release   # test suite, optimized
 pixi run run            # the zipf command-line tool
 pixi run -e py interop  # check our archives with Python's zipfile; compare sizes with zlib
+pixi run test-large     # also test ZIP64 with entries over 4 GiB (needs ~4.5 GB of disk)
 ```
 
 Without pixi, any recent gfortran and [fpm](https://fpm.fortran-lang.org) work:

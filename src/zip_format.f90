@@ -1,4 +1,11 @@
-!> ZIP records: parsing, validation and DOS date/time conversion.
+!> ZIP records: parsing, validation, serialization and DOS date/time conversion.
+!>
+!> ZIP64 (APPNOTE 4.5): a ZIP64 end record, found through a locator just
+!> before the end record, holds 64-bit entry counts and central directory
+!> size and offset. A field holding its 16- or 32-bit maximum (0xFFFF or
+!> 0xFFFFFFFF) is then found in the entry's ZIP64 extra field (id 0x0001),
+!> which lists only the fields so marked, in the order uncompressed size,
+!> compressed size, local header offset, disk number.
 !>
 !> Every length and offset read from an archive is untrusted. Each is checked
 !> against the buffer or file it points into before use; a failed check is a
@@ -6,7 +13,8 @@
 module zip_format
     use zip_kinds
     use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_NOT_ZIP, ZIP_ERR_UNSUPPORTED
-    use zip_bytes, only: get_u16, get_u32, put_u16, put_u32, read_at, bytes_to_string, string_to_bytes
+    use zip_bytes, only: get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_at, &
+                         bytes_to_string, string_to_bytes
     use zip_path, only: cp437_to_utf8
     implicit none
     private
@@ -21,17 +29,24 @@ module zip_format
         integer :: second = 0
     end type zip_datetime
 
-    !> End-of-central-directory record.
+    !> End-of-central-directory record, with any ZIP64 end record's values applied.
     type, public :: eocd_record
         integer(int64) :: offset = 0           !! 0-based position of the record in the file
-        integer :: disk = 0
-        integer :: cd_disk = 0
-        integer :: entries_on_disk = 0
-        integer :: entries_total = 0
+        integer(int64) :: cd_end = 0           !! 0-based position where the central directory ends
+        integer(int64) :: disk = 0
+        integer(int64) :: cd_disk = 0
+        integer(int64) :: entries_on_disk = 0
+        integer(int64) :: entries_total = 0
         integer(int64) :: cd_size = 0
         integer(int64) :: cd_offset = 0        !! as stored (before any prefix correction)
+        logical :: zip64 = .false.             !! values came from a ZIP64 end record
         character(len=:), allocatable :: comment
     end type eocd_record
+
+    !> Header ID of the ZIP64 extended information extra field.
+    integer, parameter :: zip64_extra_id = 1
+    !> Version needed to extract ZIP64 entries (APPNOTE 4.5).
+    integer, parameter, public :: zip64_version = 45
 
     !> Central directory file header.
     type, public :: central_record
@@ -58,7 +73,8 @@ module zip_format
     public :: find_eocd
     public :: parse_central_directory
     public :: read_local_header
-    public :: local_header_bytes, central_header_bytes, eocd_bytes
+    public :: local_header_bytes, central_header_bytes, eocd_bytes, zip64_end_bytes
+    public :: zip64_local_extra_size
 
 contains
 
@@ -109,6 +125,7 @@ contains
         type(zip_error), intent(inout) :: err  !! set on failure
 
         integer(int8), allocatable :: tail(:)
+        integer(int8) :: loc(zip64_locator_size)
         integer(int64) :: tail_start
         integer :: n, p, found, clen
 
@@ -158,19 +175,17 @@ contains
         clen                 = get_u16(tail, p + 20)
         eocd%comment         = bytes_to_string(tail(p + eocd_size : p + eocd_size + clen - 1))
 
-        ! ZIP64: a locator immediately precedes the EOCD, or fields hold the
-        ! "see ZIP64 record" sentinel.
+        eocd%cd_end          = eocd%offset
+
+        ! ZIP64: a locator immediately before the end record points to the
+        ! ZIP64 end record, whose values replace the ones above.
         if (eocd%offset >= zip64_locator_size) then
-            if (p > zip64_locator_size) then
-                if (get_u32(tail, p - zip64_locator_size) == sig_zip64_locator) then
-                    call err%set(ZIP_ERR_UNSUPPORTED, 'ZIP64 archives are not supported yet')
-                    return
-                end if
+            call read_at(unit, file_size, eocd%offset - zip64_locator_size, loc, err)
+            if (.not. err%ok()) return
+            if (get_u32(loc, 1) == sig_zip64_locator) then
+                call read_zip64_end(unit, file_size, loc, eocd, err)
+                if (.not. err%ok()) return
             end if
-        end if
-        if (eocd%cd_size == max_u32 .or. eocd%cd_offset == max_u32 .or. eocd%entries_total == max_u16) then
-            call err%set(ZIP_ERR_UNSUPPORTED, 'ZIP64 archives are not supported yet')
-            return
         end if
 
         if (eocd%disk /= 0 .or. eocd%cd_disk /= 0 .or. eocd%entries_on_disk /= eocd%entries_total) then
@@ -178,6 +193,64 @@ contains
             return
         end if
     end subroutine find_eocd
+
+    !> Read the ZIP64 end record that the locator `loc` points to, and
+    !> replace the counts, sizes and offsets in `eocd` with its values.
+    !>
+    !> The record must end exactly where the locator starts. It is looked for
+    !> at the offset the locator gives and, failing that, at the position it
+    !> must have if data was prepended to the archive.
+    subroutine read_zip64_end(unit, file_size, loc, eocd, err)
+        integer, intent(in) :: unit  !! unit of the archive, open for unformatted stream reading
+        integer(int64), intent(in) :: file_size  !! size of the archive file in bytes
+        integer(int8), intent(in) :: loc(:)  !! the ZIP64 end-of-central-directory locator
+        type(eocd_record), intent(inout) :: eocd  !! the end record; updated from the ZIP64 record
+        type(zip_error), intent(inout) :: err  !! set on failure
+
+        integer(int8) :: hdr(zip64_eocd_size)
+        integer(int64) :: loc_pos, stored_pos, actual_pos, rec_size
+        integer(int64) :: vals(4)
+
+        if (get_u32(loc, 5) /= 0 .or. get_u32(loc, 17) > 1) then
+            call err%set(ZIP_ERR_UNSUPPORTED, 'multi-disk (split) archives are not supported')
+            return
+        end if
+        loc_pos = eocd%offset - zip64_locator_size
+        stored_pos = get_u64(loc, 9)
+        actual_pos = -1
+        if (stored_pos >= 0 .and. stored_pos <= loc_pos - zip64_eocd_size) then
+            call read_at(unit, file_size, stored_pos, hdr, err)
+            if (.not. err%ok()) return
+            if (get_u32(hdr, 1) == sig_zip64_eocd) actual_pos = stored_pos
+        end if
+        if (actual_pos < 0 .and. loc_pos >= zip64_eocd_size) then
+            call read_at(unit, file_size, loc_pos - zip64_eocd_size, hdr, err)
+            if (.not. err%ok()) return
+            if (get_u32(hdr, 1) == sig_zip64_eocd) actual_pos = loc_pos - zip64_eocd_size
+        end if
+        if (actual_pos < 0) then
+            call err%set(ZIP_ERR_FORMAT, 'ZIP64 end record not found where its locator says')
+            return
+        end if
+        rec_size = get_u64(hdr, 5)
+        if (rec_size < zip64_eocd_size - 12 .or. rec_size /= loc_pos - actual_pos - 12) then
+            call err%set(ZIP_ERR_FORMAT, 'ZIP64 end record has a bad size')
+            return
+        end if
+        vals = [get_u64(hdr, 25), get_u64(hdr, 33), get_u64(hdr, 41), get_u64(hdr, 49)]
+        if (any(vals < 0)) then
+            call err%set(ZIP_ERR_FORMAT, 'ZIP64 end record value out of range')
+            return
+        end if
+        eocd%disk            = get_u32(hdr, 17)
+        eocd%cd_disk         = get_u32(hdr, 21)
+        eocd%entries_on_disk = vals(1)
+        eocd%entries_total   = vals(2)
+        eocd%cd_size         = vals(3)
+        eocd%cd_offset       = vals(4)
+        eocd%cd_end          = actual_pos
+        eocd%zip64           = .true.
+    end subroutine read_zip64_end
 
     ! ------------------------------------------------------------------------
     ! Central directory
@@ -198,36 +271,42 @@ contains
 
         integer(int8), allocatable :: cd(:)
         integer(int64) :: prefix
-        integer :: i, p
+        integer :: i, p, n
 
         cd_start = 0
         allocate(records(0))
 
-        ! The central directory sits immediately before the EOCD. Comparing
-        ! where it is with where the EOCD says it is gives the prefix length.
-        if (eocd%cd_size > eocd%offset) then
+        ! The central directory sits immediately before the end record (or the
+        ! ZIP64 end record). Comparing where it is with where the end record
+        ! says it is gives the prefix length.
+        if (eocd%cd_size > eocd%cd_end) then
             call err%set(ZIP_ERR_FORMAT, 'central directory size is larger than the file')
             return
         end if
-        cd_start = eocd%offset - eocd%cd_size
+        cd_start = eocd%cd_end - eocd%cd_size
         prefix = cd_start - eocd%cd_offset
         if (prefix < 0) then
             call err%set(ZIP_ERR_FORMAT, 'central directory offset is past its actual position')
             return
         end if
-        if (int(eocd%entries_total, int64) * central_header_size > eocd%cd_size) then
+        if (eocd%entries_total > eocd%cd_size / central_header_size) then
             call err%set(ZIP_ERR_FORMAT, 'entry count does not fit in the central directory')
             return
         end if
+        if (eocd%cd_size > huge(0) - 1) then
+            call err%set(ZIP_ERR_UNSUPPORTED, 'central directories over 2 GiB are not supported')
+            return
+        end if
+        n = int(eocd%entries_total)
 
         allocate(cd(eocd%cd_size))
         call read_at(unit, file_size, cd_start, cd, err)
         if (.not. err%ok()) return
 
         deallocate(records)
-        allocate(records(eocd%entries_total))
+        allocate(records(n))
         p = 1
-        do i = 1, eocd%entries_total
+        do i = 1, n
             call parse_central_header(cd, p, records(i), err)
             if (.not. err%ok()) then
                 err%message = err%message//' (central directory entry '//itoa(i)//')'
@@ -293,11 +372,95 @@ contains
             rec%comment = cp437_to_utf8(rec%comment)
         end if
 
-        if (rec%csize == max_u32 .or. rec%usize == max_u32 .or. rec%local_offset == max_u32) then
-            call err%set(ZIP_ERR_UNSUPPORTED, 'ZIP64 entries are not supported yet: "'//rec%name//'"')
-            return
+        if (rec%usize == max_u32 .or. rec%csize == max_u32 .or. rec%local_offset == max_u32 &
+            .or. rec%disk_start == max_u16) then
+            call read_zip64_extra(rec%extra, rec%usize, rec%csize, rec%local_offset, rec%disk_start, err)
+            if (.not. err%ok()) then
+                err%message = err%message//' for "'//rec%name//'"'
+                return
+            end if
         end if
     end subroutine parse_central_header
+
+    !> Replace each value that holds its maximum (0xFFFFFFFF, or 0xFFFF for
+    !> the disk number) with the one in the ZIP64 extra field.
+    subroutine read_zip64_extra(extra, usize, csize, offset, disk, err)
+        integer(int8), intent(in) :: extra(:)  !! the header's extra field
+        integer(int64), intent(inout) :: usize  !! uncompressed size
+        integer(int64), intent(inout) :: csize  !! compressed size
+        integer(int64), intent(inout) :: offset  !! local header offset
+        integer, intent(inout) :: disk  !! starting disk number
+        type(zip_error), intent(inout) :: err  !! set on failure
+        integer :: p, n, q
+
+        call find_extra(extra, zip64_extra_id, p, n)
+        if (p == 0) then
+            call err%set(ZIP_ERR_FORMAT, 'ZIP64 extra field missing')
+            return
+        end if
+        q = p
+        if (usize == max_u32) call take(usize)
+        if (csize == max_u32) call take(csize)
+        if (offset == max_u32) call take(offset)
+        if (.not. err%ok()) return
+        if (disk == max_u16) then
+            if (q + 3 > p + n - 1) then
+                call err%set(ZIP_ERR_FORMAT, 'ZIP64 extra field too short')
+                return
+            end if
+            disk = int(min(get_u32(extra, q), int(max_u16, int64)))
+        end if
+    contains
+        !> Read the next 8-byte value of the field into v.
+        subroutine take(v)
+            integer(int64), intent(inout) :: v  !! receives the value
+            if (.not. err%ok()) return
+            if (q + 7 > p + n - 1) then
+                call err%set(ZIP_ERR_FORMAT, 'ZIP64 extra field too short')
+                return
+            end if
+            v = get_u64(extra, q)
+            if (v < 0) call err%set(ZIP_ERR_FORMAT, 'ZIP64 value out of range')
+            q = q + 8
+        end subroutine take
+    end subroutine read_zip64_extra
+
+    !> Find the block with header ID `id` in an extra field.
+    pure subroutine find_extra(extra, id, p, n)
+        integer(int8), intent(in) :: extra(:)  !! the extra field: blocks of (id, size, data)
+        integer, intent(in) :: id  !! header ID to look for
+        integer, intent(out) :: p  !! 1-based start of the block's data, or 0 if there is none
+        integer, intent(out) :: n  !! size of the block's data
+        integer :: q, k
+        p = 0
+        n = 0
+        q = 1
+        do while (q + 3 <= size(extra))
+            k = get_u16(extra, q + 2)
+            if (q + 3 + k > size(extra)) return       ! malformed: stop
+            if (get_u16(extra, q) == id) then
+                p = q + 4
+                n = k
+                return
+            end if
+            q = q + 4 + k
+        end do
+    end subroutine find_extra
+
+    !> `extra` without its ZIP64 block (or any malformed tail).
+    pure function strip_zip64(extra) result(out)
+        integer(int8), intent(in) :: extra(:)  !! an extra field
+        integer(int8), allocatable :: out(:)
+        integer :: q, k
+        allocate(out(0))
+        q = 1
+        do while (q + 3 <= size(extra))
+            k = get_u16(extra, q + 2)
+            if (q + 3 + k > size(extra)) exit
+            if (get_u16(extra, q) /= zip64_extra_id) out = [out, extra(q : q + 3 + k)]
+            q = q + 4 + k
+        end do
+    end function strip_zip64
 
     ! ------------------------------------------------------------------------
     ! Local header
@@ -315,8 +478,9 @@ contains
         type(zip_error), intent(inout) :: err  !! set on failure
 
         integer(int8) :: hdr(local_header_size)
-        integer(int8), allocatable :: name(:)
-        integer :: n_name, n_extra, flags
+        integer(int8), allocatable :: var(:)
+        integer(int64) :: lcsize, lusize, no_offset
+        integer :: n_name, n_extra, flags, no_disk
 
         data_offset = -1
         call read_at(unit, file_size, rec%local_offset, hdr, err)
@@ -335,10 +499,14 @@ contains
             return
         end if
 
-        allocate(name(n_name))
-        call read_at(unit, file_size, rec%local_offset + local_header_size, name, err)
+        allocate(var(n_name + n_extra))
+        call read_at(unit, file_size, rec%local_offset + local_header_size, var, err)
         if (.not. err%ok()) return
-        if (n_name /= len(rec%raw_name) .or. bytes_to_string(name) /= rec%raw_name) then
+        if (n_name /= len(rec%raw_name)) then
+            call err%set(ZIP_ERR_FORMAT, 'local header name does not match central directory for "'//rec%name//'"')
+            return
+        end if
+        if (bytes_to_string(var(1:n_name)) /= rec%raw_name) then
             call err%set(ZIP_ERR_FORMAT, 'local header name does not match central directory for "'//rec%name//'"')
             return
         end if
@@ -348,8 +516,18 @@ contains
         end if
         ! Without a data descriptor the local CRC and sizes must also agree.
         if (.not. btest(flags, flag_data_descriptor)) then
-            if (get_u32(hdr, 15) /= rec%crc .or. get_u32(hdr, 19) /= rec%csize .or. get_u32(hdr, 23) /= rec%usize) then
-                ! ZIP64 local headers hold 0xFFFFFFFF here: handled in a later phase.
+            lcsize = get_u32(hdr, 19)
+            lusize = get_u32(hdr, 23)
+            if (lcsize == max_u32 .or. lusize == max_u32) then
+                no_offset = 0
+                no_disk = 0
+                call read_zip64_extra(var(n_name + 1:), lusize, lcsize, no_offset, no_disk, err)
+                if (.not. err%ok()) then
+                    err%message = err%message//' in local header of "'//rec%name//'"'
+                    return
+                end if
+            end if
+            if (get_u32(hdr, 15) /= rec%crc .or. lcsize /= rec%csize .or. lusize /= rec%usize) then
                 call err%set(ZIP_ERR_FORMAT, 'local header CRC/sizes do not match central directory for "'//rec%name//'"')
                 return
             end if
@@ -360,11 +538,20 @@ contains
     ! Serialization (writing)
     ! ------------------------------------------------------------------------
 
-    !> Local file header for `rec` (no extra field).
-    pure function local_header_bytes(rec) result(b)
+    !> Size of the ZIP64 extra field written in local headers.
+    pure integer function zip64_local_extra_size()
+        zip64_local_extra_size = 4 + 16
+    end function zip64_local_extra_size
+
+    !> Local file header for `rec`. With `zip64`, both sizes are 0xFFFFFFFF
+    !> and are given in a ZIP64 extra field; otherwise there is no extra field.
+    pure function local_header_bytes(rec, zip64) result(b)
         type(central_record), intent(in) :: rec  !! the entry; raw_name is written
+        logical, intent(in) :: zip64  !! write the sizes in a ZIP64 extra field
         integer(int8), allocatable :: b(:)
-        allocate(b(local_header_size + len(rec%raw_name)))
+        integer :: n_extra, q
+        n_extra = merge(zip64_local_extra_size(), 0, zip64)
+        allocate(b(local_header_size + len(rec%raw_name) + n_extra))
         call put_u32(b, 1, sig_local_header)
         call put_u16(b, 5, int(rec%version_needed, int32))
         call put_u16(b, 7, int(rec%flags, int32))
@@ -372,18 +559,60 @@ contains
         call put_u16(b, 11, int(rec%dos_time, int32))
         call put_u16(b, 13, int(rec%dos_date, int32))
         call put_u32(b, 15, rec%crc)
-        call put_u32(b, 19, rec%csize)
-        call put_u32(b, 23, rec%usize)
+        if (zip64) then
+            call put_u32(b, 19, max_u32)
+            call put_u32(b, 23, max_u32)
+        else
+            call put_u32(b, 19, rec%csize)
+            call put_u32(b, 23, rec%usize)
+        end if
         call put_u16(b, 27, int(len(rec%raw_name), int32))
-        call put_u16(b, 29, 0_int32)
-        b(local_header_size + 1:) = string_to_bytes(rec%raw_name)
+        call put_u16(b, 29, int(n_extra, int32))
+        q = local_header_size + len(rec%raw_name)
+        b(local_header_size + 1 : q) = string_to_bytes(rec%raw_name)
+        if (zip64) then
+            call put_u16(b, q + 1, int(zip64_extra_id, int32))
+            call put_u16(b, q + 3, 16_int32)
+            call put_u64(b, q + 5, rec%usize)
+            call put_u64(b, q + 13, rec%csize)
+        end if
     end function local_header_bytes
 
-    !> Central directory header for `rec` (no extra field or comment).
-    pure function central_header_bytes(rec) result(b)
+    !> Central directory header for `rec` (no comment).
+    !>
+    !> Sizes and the offset that do not fit in 32 bits, or all three with
+    !> `force_zip64`, go in a ZIP64 extra field. Any other extra blocks of
+    !> `rec` are kept after it; an old ZIP64 block is dropped.
+    pure function central_header_bytes(rec, force_zip64) result(b)
         type(central_record), intent(in) :: rec  !! the entry; raw_name is written
+        logical, intent(in) :: force_zip64  !! put all three values in a ZIP64 extra field
         integer(int8), allocatable :: b(:)
-        allocate(b(central_header_size + len(rec%raw_name)))
+        integer(int8), allocatable :: other(:), z64(:)
+        logical :: big_u, big_c, big_o
+        integer :: q, k
+        big_u = force_zip64 .or. rec%usize >= max_u32
+        big_c = force_zip64 .or. rec%csize >= max_u32
+        big_o = force_zip64 .or. rec%local_offset >= max_u32
+        allocate(z64(0))
+        if (big_u .or. big_c .or. big_o) then
+            k = 8 * count([big_u, big_c, big_o])
+            deallocate(z64)
+            allocate(z64(4 + k))
+            call put_u16(z64, 1, int(zip64_extra_id, int32))
+            call put_u16(z64, 3, int(k, int32))
+            q = 5
+            if (big_u) call put_u64(z64, q, rec%usize)
+            if (big_u) q = q + 8
+            if (big_c) call put_u64(z64, q, rec%csize)
+            if (big_c) q = q + 8
+            if (big_o) call put_u64(z64, q, rec%local_offset)
+        end if
+        if (allocated(rec%extra)) then
+            other = strip_zip64(rec%extra)
+        else
+            allocate(other(0))
+        end if
+        allocate(b(central_header_size + len(rec%raw_name) + size(z64) + size(other)))
         call put_u32(b, 1, sig_central_header)
         call put_u16(b, 5, int(rec%version_made_by, int32))
         call put_u16(b, 7, int(rec%version_needed, int32))
@@ -392,21 +621,25 @@ contains
         call put_u16(b, 13, int(rec%dos_time, int32))
         call put_u16(b, 15, int(rec%dos_date, int32))
         call put_u32(b, 17, rec%crc)
-        call put_u32(b, 21, rec%csize)
-        call put_u32(b, 25, rec%usize)
+        call put_u32(b, 21, merge(max_u32, rec%csize, big_c))
+        call put_u32(b, 25, merge(max_u32, rec%usize, big_u))
         call put_u16(b, 29, int(len(rec%raw_name), int32))
-        call put_u16(b, 31, 0_int32)
+        call put_u16(b, 31, int(size(z64) + size(other), int32))
         call put_u16(b, 33, 0_int32)
         call put_u16(b, 35, 0_int32)
         call put_u16(b, 37, int(rec%internal_attr, int32))
         call put_u32(b, 39, rec%external_attr)
-        call put_u32(b, 43, rec%local_offset)
-        b(central_header_size + 1:) = string_to_bytes(rec%raw_name)
+        call put_u32(b, 43, merge(max_u32, rec%local_offset, big_o))
+        q = central_header_size + len(rec%raw_name)
+        b(central_header_size + 1 : q) = string_to_bytes(rec%raw_name)
+        b(q + 1 : q + size(z64)) = z64
+        b(q + size(z64) + 1 :) = other
     end function central_header_bytes
 
-    !> End-of-central-directory record.
+    !> End-of-central-directory record. Values too large for their fields
+    !> are written as their maximum (a ZIP64 end record must then precede it).
     pure function eocd_bytes(n_entries, cd_size, cd_offset, comment) result(b)
-        integer, intent(in) :: n_entries  !! number of entries (at most 65535)
+        integer(int64), intent(in) :: n_entries  !! number of entries
         integer(int64), intent(in) :: cd_size  !! size of the central directory in bytes
         integer(int64), intent(in) :: cd_offset  !! 0-based offset of the central directory
         character(len=*), intent(in) :: comment  !! archive comment (at most 65535 bytes)
@@ -415,13 +648,39 @@ contains
         call put_u32(b, 1, sig_eocd)
         call put_u16(b, 5, 0_int32)
         call put_u16(b, 7, 0_int32)
-        call put_u16(b, 9, int(n_entries, int32))
-        call put_u16(b, 11, int(n_entries, int32))
-        call put_u32(b, 13, cd_size)
-        call put_u32(b, 17, cd_offset)
+        call put_u16(b, 9, int(min(n_entries, int(max_u16, int64)), int32))
+        call put_u16(b, 11, int(min(n_entries, int(max_u16, int64)), int32))
+        call put_u32(b, 13, min(cd_size, max_u32))
+        call put_u32(b, 17, min(cd_offset, max_u32))
         call put_u16(b, 21, int(len(comment), int32))
         b(eocd_size + 1:) = string_to_bytes(comment)
     end function eocd_bytes
+
+    !> ZIP64 end record followed by its locator; they go right after the
+    !> central directory, before the end record.
+    pure function zip64_end_bytes(n_entries, cd_size, cd_offset) result(b)
+        integer(int64), intent(in) :: n_entries  !! number of entries
+        integer(int64), intent(in) :: cd_size  !! size of the central directory in bytes
+        integer(int64), intent(in) :: cd_offset  !! 0-based offset of the central directory
+        integer(int8), allocatable :: b(:)
+        integer :: q
+        allocate(b(zip64_eocd_size + zip64_locator_size))
+        call put_u32(b, 1, sig_zip64_eocd)
+        call put_u64(b, 5, int(zip64_eocd_size - 12, int64))
+        call put_u16(b, 13, int(3 * 256 + zip64_version, int32))
+        call put_u16(b, 15, int(zip64_version, int32))
+        call put_u32(b, 17, 0_int64)
+        call put_u32(b, 21, 0_int64)
+        call put_u64(b, 25, n_entries)
+        call put_u64(b, 33, n_entries)
+        call put_u64(b, 41, cd_size)
+        call put_u64(b, 49, cd_offset)
+        q = zip64_eocd_size
+        call put_u32(b, q + 1, sig_zip64_locator)
+        call put_u32(b, q + 5, 0_int64)
+        call put_u64(b, q + 9, cd_offset + cd_size)
+        call put_u32(b, q + 17, 1_int64)
+    end function zip64_end_bytes
 
     !> Decimal representation of an integer, without padding.
     pure function itoa(i) result(s)

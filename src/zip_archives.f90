@@ -34,7 +34,8 @@ module zip_archives
     use zip_inflate, only: inflate
     use zip_format, only: zip_datetime, eocd_record, central_record, dos_to_datetime, datetime_to_dos, &
                           find_eocd, parse_central_directory, read_local_header, &
-                          local_header_bytes, central_header_bytes, eocd_bytes
+                          local_header_bytes, central_header_bytes, eocd_bytes, zip64_end_bytes, &
+                          zip64_local_extra_size, zip64_version
     use zip_path, only: safe_entry_path, join_path, parent_dir
     use zip_os, only: zip_make_dirs, zip_replace_file, zip_rename_file, zip_delete_file
     implicit none
@@ -69,6 +70,7 @@ module zip_archives
         character(len=:), allocatable :: tmp_name           !! mode 'w': file being written
         integer(int64) :: write_pos = 0                      !! mode 'w': where the next entry goes
         integer(int64) :: high_water = 0                     !! mode 'w': furthest byte ever written
+        logical :: force_zip64 = .false.                     !! mode 'w': ZIP64 records even when not needed
         integer, allocatable :: hash_slots(:)      !! open addressing; 0 = empty, else record index
         integer(int64) :: max_entry_size = huge(0_int64)
         integer(int64) :: max_total_size = huge(0_int64)
@@ -135,6 +137,9 @@ module zip_archives
     integer(int64), parameter :: file_attr = int(o'100644', int64) * 65536     !! regular file, rw-r--r--
     integer(int64), parameter :: dir_attr = int(o'40755', int64) * 65536 + 16  !! directory, rwxr-xr-x, DOS dir bit
     integer, parameter :: default_level = 6    !! compression level when none is given
+    !> Inputs within 4 MiB of 4 GiB get ZIP64 local headers: deflate output can
+    !> exceed its input by 5 bytes per block of at least 16384 bytes (under 0.1%).
+    integer(int64), parameter :: zip64_threshold = max_u32 - 4194304_int64
 
 contains
 
@@ -144,10 +149,16 @@ contains
 
     !> Open an archive: 'r' to read an existing one, 'w' to create a new one.
     !> In mode 'w' nothing appears at `filename` until `close` succeeds.
-    subroutine za_open(self, filename, mode, stat, errmsg)
+    !>
+    !> ZIP64 records are read whenever present, and written whenever needed:
+    !> for entries or offsets of 4 GiB or more, and for 65535 entries or more.
+    !> `force_zip64` writes them for every entry, for readers or tests that
+    !> want them.
+    subroutine za_open(self, filename, mode, force_zip64, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! the archive object; must not already be open
         character(len=*), intent(in) :: filename  !! path of the ZIP file
         character(len=*), intent(in), optional :: mode  !! 'r' to read (default) or 'w' to create (replacing any existing file)
+        logical, intent(in), optional :: force_zip64  !! mode 'w': always write ZIP64 records (default .false.)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
@@ -163,6 +174,7 @@ contains
             call self%err%set(ZIP_ERR_ARGUMENT, 'archive is already open: '//self%filename)
         else if (m == 'w') then
             call open_for_writing(self, filename)
+            if (present(force_zip64)) self%force_zip64 = force_zip64
         else if (m /= 'r') then
             call self%err%set(ZIP_ERR_ARGUMENT, 'mode must be ''r'' or ''w''')
         else
@@ -232,6 +244,7 @@ contains
         self%n_records = 0
         self%write_pos = 0
         self%high_water = 0
+        self%force_zip64 = .false.
         if (allocated(self%tmp_name)) deallocate(self%tmp_name)
         if (allocated(self%hash_slots)) deallocate(self%hash_slots)
         if (allocated(self%comment)) deallocate(self%comment)
@@ -702,7 +715,7 @@ contains
                     inquire(unit=fs%unit, size=fs%file_size)
                     fs%remaining = max(fs%file_size, 0_int64)
                     src%inner = fs
-                    call write_entry(self, name, src, level, mtime)
+                    call write_entry(self, name, src, fs%remaining, level, mtime)
                     close(fs%unit, iostat=ios)
                 end if
             end if
@@ -753,8 +766,12 @@ contains
             if (self%err%ok()) then
                 call new_record(self, full, mtime, rec)
                 rec%version_needed = 20
+                if (self%force_zip64 .or. rec%local_offset >= max_u32) then
+                    rec%version_needed = zip64_version
+                    rec%version_made_by = 3 * 256 + zip64_version
+                end if
                 rec%external_attr = dir_attr
-                hdr = local_header_bytes(rec)
+                hdr = local_header_bytes(rec, self%force_zip64)
                 call write_at(self, rec%local_offset, hdr)
                 if (self%err%ok()) call commit_record(self, rec, rec%local_offset + size(hdr, kind=int64))
             end if
@@ -793,21 +810,28 @@ contains
         call entry_name(self, name, .false., full)
         if (.not. self%err%ok()) return
         src%inner = memory_source(data=bytes)
-        call write_entry(self, full, src, level, mtime)
+        call write_entry(self, full, src, size(bytes, kind=int64), level, mtime)
     end subroutine add_memory
 
     !> Write one file entry: data first (compressed, or stored if that is
     !> not smaller), then its local header in front of it.
-    subroutine write_entry(self, name, src, level, mtime)
+    !>
+    !> The header's size must be fixed before the data is written, so whether
+    !> it carries ZIP64 sizes is decided from the input size: deflate output
+    !> is never more than 0.1% larger than its input, and a larger result is
+    !> replaced by the stored data.
+    subroutine write_entry(self, name, src, known_size, level, mtime)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
         character(len=*), intent(in) :: name  !! validated entry name
         type(counting_source), intent(inout) :: src  !! the data, not yet read
+        integer(int64), intent(in) :: known_size  !! number of bytes `src` will deliver
         integer, intent(in), optional :: level  !! compression level (default 6)
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record
         type(central_record) :: rec
         type(archive_sink) :: sink
         integer :: lev
         integer(int64) :: data_start
+        logical :: local64
 
         lev = default_level
         if (present(level)) lev = level
@@ -817,7 +841,9 @@ contains
         end if
 
         call new_record(self, name, mtime, rec)
+        local64 = self%force_zip64 .or. known_size >= zip64_threshold
         data_start = rec%local_offset + local_header_size + len(rec%raw_name)
+        if (local64) data_start = data_start + zip64_local_extra_size()
         sink = archive_sink(unit=self%unit, pos=data_start)
 
         if (lev > 0) then
@@ -841,13 +867,16 @@ contains
         rec%crc = src%crc
         rec%usize = src%total
         rec%csize = sink%pos - data_start
-        if (rec%usize >= max_u32 .or. rec%csize >= max_u32 .or. sink%pos >= max_u32) then
-            call self%err%set(ZIP_ERR_UNSUPPORTED, '"'//name//'" would need ZIP64 (archives over 4 GiB)')
+        if (.not. local64 .and. (rec%usize >= max_u32 .or. rec%csize >= max_u32)) then
+            ! Cannot happen for sources of a known size; never write a wrong header.
+            call self%err%set(ZIP_ERR_IO, '"'//name//'" delivered more data than its size')
             return
         end if
         rec%version_needed = merge(20, 10, rec%method == zip_method_deflated)
+        if (local64 .or. rec%local_offset >= max_u32) rec%version_needed = zip64_version
+        if (rec%version_needed == zip64_version) rec%version_made_by = 3 * 256 + zip64_version
         rec%external_attr = file_attr
-        call write_at(self, rec%local_offset, local_header_bytes(rec))
+        call write_at(self, rec%local_offset, local_header_bytes(rec, local64))
         if (self%err%ok()) call commit_record(self, rec, sink%pos)
     end subroutine write_entry
 
@@ -927,8 +956,8 @@ contains
             call self%err%set(ZIP_ERR_ARGUMENT, 'entry name is longer than 65535 bytes')
         else if (self%find(full) /= 0) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'the archive already has an entry "'//full//'"')
-        else if (self%n_records >= max_u16) then
-            call self%err%set(ZIP_ERR_UNSUPPORTED, 'more than 65535 entries would need ZIP64')
+        else if (self%n_records >= 1073741823) then
+            call self%err%set(ZIP_ERR_LIMIT, 'too many entries')
         end if
     end subroutine entry_name
 
@@ -949,26 +978,27 @@ contains
         name = path(i:)
     end function default_name
 
-    !> Write the central directory and end record, then move the archive into place.
+    !> Write the central directory and end record (preceded by the ZIP64 end
+    !> record and locator when needed), then move the archive into place.
     subroutine finish_writing(self)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
         type(memory_sink) :: cd
-        integer(int64) :: cd_offset, end_pos
+        integer(int64) :: cd_offset, cd_size, end_pos, n
         integer :: i, ios
         character(len=256) :: iomsg
 
         cd_offset = self%write_pos
+        n = self%n_records
         do i = 1, self%n_records
-            call cd%put(central_header_bytes(self%records(i)), self%err)
+            call cd%put(central_header_bytes(self%records(i), self%force_zip64), self%err)
             if (.not. self%err%ok()) exit
         end do
+        cd_size = cd%n
         if (self%err%ok()) then
-            if (cd_offset + cd%n >= max_u32) then
-                call self%err%set(ZIP_ERR_UNSUPPORTED, 'archive over 4 GiB would need ZIP64')
-            else
-                call cd%put(eocd_bytes(self%n_records, cd%n, cd_offset, self%comment), self%err)
-            end if
+            if (self%force_zip64 .or. n >= max_u16 .or. cd_size >= max_u32 .or. cd_offset >= max_u32) &
+                call cd%put(zip64_end_bytes(n, cd_size, cd_offset), self%err)
         end if
+        if (self%err%ok()) call cd%put(eocd_bytes(n, cd_size, cd_offset, self%comment), self%err)
         if (self%err%ok() .and. cd%n > 0) call write_at(self, cd_offset, cd%data(1:cd%n))
         end_pos = cd_offset + cd%n
         if (self%err%ok()) then

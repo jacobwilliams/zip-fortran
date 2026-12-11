@@ -11,6 +11,7 @@ is committed, so the Fortran tests never need Python. The file contents here
 must stay in sync with test/fixture_data.f90.
 """
 
+import contextlib
 import io
 import random
 import struct
@@ -67,7 +68,7 @@ def info(name, compress, comment=b""):
     return zi
 
 
-def build(entries, compress, comment=b"", fp=None, level=None):
+def build(entries, compress, comment=b"", fp=None, level=None, force_zip64=False):
     """entries: list of (name, data[, entry_comment[, level]]). Returns bytes."""
     buf = fp if fp is not None else io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -75,8 +76,13 @@ def build(entries, compress, comment=b"", fp=None, level=None):
             name, data = e[0], e[1]
             ecomment = e[2] if len(e) > 2 else b""
             elevel = e[3] if len(e) > 3 else level
-            zf.writestr(info(name, compress, ecomment), b"" if data is None else data,
-                        compresslevel=elevel)
+            zi = info(name, compress, ecomment)
+            if force_zip64:
+                zi.compress_level = elevel
+                with zf.open(zi, "w", force_zip64=True) as f:
+                    f.write(data or b"")
+            else:
+                zf.writestr(zi, b"" if data is None else data, compresslevel=elevel)
         zf.comment = comment
     return buf.getvalue() if fp is None else None
 
@@ -93,6 +99,17 @@ class Unseekable(io.RawIOBase):
     def write(self, b):
         self.data += b
         return len(b)
+
+
+@contextlib.contextmanager
+def always_zip64():
+    """Make zipfile use ZIP64 records for everything it can, however small."""
+    saved = zipfile.ZIP64_LIMIT, zipfile.ZIP_FILECOUNT_LIMIT
+    zipfile.ZIP64_LIMIT, zipfile.ZIP_FILECOUNT_LIMIT = 0, 0
+    try:
+        yield
+    finally:
+        zipfile.ZIP64_LIMIT, zipfile.ZIP_FILECOUNT_LIMIT = saved
 
 
 # --- helpers for patching -----------------------------------------------------
@@ -172,6 +189,14 @@ def main(outdir):
     cp[c0 + 46:c0 + 46 + len(CP437_NAME)] = CP437_NAME
     save(out / "cp437.zip", bytes(cp))
 
+    # ZIP64 everywhere Python allows: local and central extra fields (sizes,
+    # and offsets after the first entry), ZIP64 end record and locator, and
+    # 0xFFFF/0xFFFFFFFF in the end record.
+    with always_zip64():
+        z64 = build(FILES, zipfile.ZIP_DEFLATED, comment=b"zip64 fixture", force_zip64=True)
+    save(out / "zip64.zip", z64)
+    save(out / "zip64_prefixed.zip", b"#!/bin/sh\nexit 0\n" + z64)
+
     # Zip slip: unsafe names next to safe ones.
     save(out / "zipslip.zip", build([
         ("ok.txt", HELLO),
@@ -238,6 +263,28 @@ def main(outdir):
     # Deflated entry with corrupt compressed data (block type 3 = invalid).
     _, d0 = first_lfh_data(small)
     save(bad / "bad_deflate_data.zip", patch(small, d0, "<B", 0x07))
+
+    # --- malformed ZIP64 -------------------------------------------------------
+    with always_zip64():
+        z = build([("hello.txt", HELLO), ("dir/binary.bin", BINARY)], zipfile.ZIP_STORED, force_zip64=True)
+    ze = find_eocd(z)
+    loc = ze - 20
+    rec = struct.unpack_from("<Q", z, loc + 8)[0]          # ZIP64 end record offset
+    zc = z.index(b"PK\x01\x02")                            # first central header
+    save(bad / "zip64_bad_record_signature.zip", patch(z, rec, "<I", 0x12345678))
+    save(bad / "zip64_bad_record_size.zip", patch(z, rec + 4, "<Q", 1000))
+    save(bad / "zip64_multi_disk.zip", patch(z, loc + 16, "<I", 2))
+    save(bad / "zip64_huge_count.zip",
+         patch(patch(z, rec + 24, "<Q", 1 << 40), rec + 32, "<Q", 1 << 40))
+    save(bad / "zip64_value_out_of_range.zip", patch(z, rec + 40, "<Q", 1 << 63))
+    # Central header says "see ZIP64 extra" but has no extra field.
+    save(bad / "zip64_missing_extra.zip", patch(stored, cd + 24, "<I", 0xFFFFFFFF))
+    # ZIP64 extra field claims 8 bytes, but the header needs two values.
+    n_name = struct.unpack_from("<H", z, zc + 28)[0]
+    save(bad / "zip64_short_extra.zip", patch(z, zc + 46 + n_name + 2, "<H", 8))
+    # Local header's ZIP64 size disagrees with the central directory.
+    ln = struct.unpack_from("<H", z, 26)[0]
+    save(bad / "zip64_local_mismatch.zip", patch(z, 30 + ln + 4, "<Q", len(HELLO) + 1))
 
 
 if __name__ == "__main__":

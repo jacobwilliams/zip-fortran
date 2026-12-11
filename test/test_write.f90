@@ -28,7 +28,10 @@ contains
             new_unittest('names', test_names), &
             new_unittest('errors', test_errors), &
             new_unittest('discard', test_discard), &
-            new_unittest('replace-existing', test_replace_existing) ]
+            new_unittest('replace-existing', test_replace_existing), &
+            new_unittest('force-zip64', test_force_zip64), &
+            new_unittest('zip64-entry-count', test_zip64_count), &
+            new_unittest('zip64-large (set ZIP_LARGE_TESTS=1)', test_zip64_large) ]
     end subroutine collect_write_tests
 
     !> Make sure the scratch directory exists.
@@ -444,5 +447,154 @@ contains
         call check(error, z%count(), 1, 'count'); if (allocated(error)) return
         call z%close()
     end subroutine test_replace_existing
+
+    !> Whole contents of a file, as bytes.
+    function read_file_bytes(path) result(b)
+        character(len=*), intent(in) :: path  !! file to read
+        integer(int8), allocatable :: b(:)
+        integer :: u, n
+        open(newunit=u, file=path, status='old', access='stream', form='unformatted', action='read')
+        inquire(unit=u, size=n)
+        allocate(b(n))
+        if (n > 0) read(u) b
+        close(u)
+    end function read_file_bytes
+
+    !> Number of times the 4-byte signature `sig` occurs in `b`.
+    pure integer function count_sig(b, sig)
+        integer(int8), intent(in) :: b(:)  !! bytes to search
+        integer(int8), intent(in) :: sig(4)  !! signature bytes
+        integer :: i
+        count_sig = 0
+        do i = 1, size(b) - 3
+            if (all(b(i:i+3) == sig)) count_sig = count_sig + 1
+        end do
+    end function count_sig
+
+    !> `force_zip64` writes ZIP64 records for small archives; they read back.
+    subroutine test_force_zip64(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s
+        integer(int8), allocatable :: b(:)
+        integer(int8), parameter :: sig_z64_end(4) = [80_int8, 75_int8, 6_int8, 6_int8]
+        integer(int8), parameter :: sig_z64_loc(4) = [80_int8, 75_int8, 6_int8, 7_int8]
+        integer :: ist
+        call setup()
+        call z%open(scratch('w_zip64.zip'), mode='w', force_zip64=.true., stat=ist)
+        call check(error, ist, ZIP_OK, 'open'); if (allocated(error)) return
+        call z%add_string('hello.txt', hello_text(), stat=ist)
+        call check(error, ist, ZIP_OK, 'add hello'); if (allocated(error)) return
+        call z%add_dir('dir', stat=ist)
+        call check(error, ist, ZIP_OK, 'add dir'); if (allocated(error)) return
+        call z%add_bytes('dir/big.bin', big_data(), stat=ist)
+        call check(error, ist, ZIP_OK, 'add big'); if (allocated(error)) return
+        call z%add_bytes('noise.bin', noise(50000), stat=ist)
+        call check(error, ist, ZIP_OK, 'add noise'); if (allocated(error)) return
+        call z%add_string('empty.txt', '', stat=ist)
+        call check(error, ist, ZIP_OK, 'add empty'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+
+        b = read_file_bytes(scratch('w_zip64.zip'))
+        call check(error, count_sig(b, sig_z64_end), 1, 'one ZIP64 end record'); if (allocated(error)) return
+        call check(error, count_sig(b, sig_z64_loc), 1, 'one ZIP64 locator'); if (allocated(error)) return
+
+        call z%open(scratch('w_zip64.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'reopen'); if (allocated(error)) return
+        call check(error, z%count(), 5, 'count'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test()'); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s)
+        call check(error, s, hello_text(), 'hello'); if (allocated(error)) return
+        call z%extract('dir/big.bin', to_bytes=b)
+        call check(error, all(b == big_data()), 'big'); if (allocated(error)) return
+        call z%get_entry(4, e)
+        call check(error, e%method, zip_method_stored, 'noise stored'); if (allocated(error)) return
+        call z%extract(4, to_bytes=b)
+        call check(error, all(b == noise(50000)), 'noise'); if (allocated(error)) return
+        call z%get_entry(2, e)
+        call check(error, e%is_dir, 'dir'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_force_zip64
+
+    !> More than 65535 entries needs a ZIP64 end record.
+    subroutine test_zip64_count(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer, parameter :: n = 70000
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s
+        character(len=16) :: name
+        integer :: i, ist
+        call setup()
+        call z%open(scratch('w_count.zip'), mode='w')
+        do i = 1, n
+            write(name, '(a,i0)') 'e', i
+            call z%add_string(trim(name), trim(name), level=0, stat=ist)
+            if (ist /= ZIP_OK) exit
+        end do
+        call check(error, ist, ZIP_OK, 'add'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+
+        call z%open(scratch('w_count.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'reopen'); if (allocated(error)) return
+        call check(error, z%count(), n, 'count'); if (allocated(error)) return
+        do i = 1, n, 9999
+            write(name, '(a,i0)') 'e', i
+            call check(error, z%find(trim(name)), i, 'find'); if (allocated(error)) return
+            call z%extract(i, to_string=s)
+            call check(error, s, trim(name), 'contents'); if (allocated(error)) return
+        end do
+        call check(error, z%find('e70000'), n, 'last'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_zip64_count
+
+    !> Opt-in (ZIP_LARGE_TESTS=1; needs about 4.5 GB of disk and a minute):
+    !> entries over 4 GiB, stored and deflated, and entries at offsets over
+    !> 4 GiB. The input is a sparse file of zeros ending in one 'x'.
+    subroutine test_zip64_large(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer(int64), parameter :: big = 4_int64 * 1024**3 + 12345
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s, src, path
+        character(len=8) :: flag
+        integer :: ist, u, n
+
+        call get_environment_variable('ZIP_LARGE_TESTS', flag, n)
+        if (flag /= '1') return
+        call setup()
+        src = scratch('large_src.bin')
+        path = scratch('w_large.zip')
+        open(newunit=u, file=src, status='replace', access='stream', form='unformatted', action='write')
+        write(u, pos=big) 'x'
+        close(u)
+
+        call z%open(path, mode='w', stat=ist)
+        call z%add_file(src, as='stored.bin', level=0, stat=ist)
+        call check(error, ist, ZIP_OK, 'add stored'); if (allocated(error)) return
+        call z%add_file(src, as='deflated.bin', level=1, stat=ist)
+        call check(error, ist, ZIP_OK, 'add deflated'); if (allocated(error)) return
+        call z%add_string('after.txt', hello_text(), stat=ist)
+        call check(error, ist, ZIP_OK, 'add small'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+        call zip_delete_file(src, ist)
+
+        call z%open(path, stat=ist)
+        call check(error, ist, ZIP_OK, 'reopen'); if (allocated(error)) return
+        call z%get_entry(1, e)
+        call check(error, e%size == big .and. e%compressed_size == big, 'stored sizes'); if (allocated(error)) return
+        call z%get_entry(2, e)
+        call check(error, e%size == big .and. e%compressed_size < 50000000_int64, 'deflated sizes')
+        if (allocated(error)) return
+        call z%extract('after.txt', to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. s == hello_text(), 'entry past 4 GiB'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test() all'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_zip64_large
 
 end module test_write

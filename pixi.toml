@@ -19,6 +19,7 @@ build = { cmd = "fpm build --profile debug --flag \"$ZIP_DEBUG_FLAGS\"", descrip
 build-release = { cmd = "fpm build --profile release", description = "Build the library and zipf (optimized)" }
 test = { cmd = "fpm test --profile debug --flag \"$ZIP_DEBUG_FLAGS\"", description = "Run the test suite (debug, runtime checks)" }
 test-release = { cmd = "fpm test --profile release", description = "Run the test suite (optimized)" }
+test-large = { cmd = "fpm test --profile release", env = { ZIP_LARGE_TESTS = "1" }, description = "Run the test suite including the over-4-GiB ZIP64 test (about 4.5 GB of disk)" }
 run = { cmd = "fpm run --profile release --", description = "Run the zipf command-line tool" }
 clean = { cmd = "fpm clean --all", description = "Remove build output" }
 ci = { depends-on = ["test", "test-release"], description = "Everything CI runs" }
@@ -31,6 +32,7 @@ python = ">=3.13"
 [feature.py.tasks]
 fixtures = { cmd = "python -I test/fixtures/make_fixtures.py test/fixtures", description = "Regenerate the committed test fixture archives" }
 interop = { cmd = "python -I test/interop/check_interop.py", description = "Check archives written by zip-fortran with Python's zipfile, and sizes against zlib" }
+interop-large = { cmd = "python -I test/interop/check_interop.py", env = { ZIP_LARGE_TESTS = "1" }, description = "interop, plus an archive over 4 GiB (about 4.5 GB of disk)" }
 
 [environments]
 py = { features = ["py"], solve-group = "default" }

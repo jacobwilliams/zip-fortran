@@ -33,6 +33,8 @@ contains
             new_unittest('data-descriptor', test_descriptor), &
             new_unittest('encrypted', test_encrypted), &
             new_unittest('deflated', test_deflated), &
+            new_unittest('zip64', test_zip64), &
+            new_unittest('zip64-prefixed', test_zip64_prefixed), &
             new_unittest('malformed', test_malformed), &
             new_unittest('no-partial-output', test_no_partial_output), &
             new_unittest('failure-keeps-existing-file', test_keeps_existing) ]
@@ -347,12 +349,36 @@ contains
     !> Deflated entries (written by zlib via Python) extract to the same data as stored.zip.
     subroutine test_deflated(error)
         type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        call check_deflated_files('deflated.zip', error)
+    end subroutine test_deflated
+
+    !> The same files in ZIP64 form: ZIP64 local and central extra fields
+    !> and a ZIP64 end record.
+    subroutine test_zip64(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        call check_deflated_files('zip64.zip', error); if (allocated(error)) return
+        call open_ok(z, 'zip64.zip', error); if (allocated(error)) return
+        call check(error, z%get_comment(), 'zip64 fixture', 'comment')
+        call z%close()
+    end subroutine test_zip64
+
+    !> ZIP64 with data in front: the ZIP64 end record is not where its locator says.
+    subroutine test_zip64_prefixed(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        call check_deflated_files('zip64_prefixed.zip', error)
+    end subroutine test_zip64_prefixed
+
+    !> Open a fixture holding the standard files, deflated, and check them all.
+    subroutine check_deflated_files(name, error)
+        character(len=*), intent(in) :: name  !! fixture file name
+        type(error_type), allocatable, intent(out) :: error  !! set if the check fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s
         integer(int8), allocatable :: b(:)
         integer :: ist
-        call open_ok(z, 'deflated.zip', error); if (allocated(error)) return
+        call open_ok(z, name, error); if (allocated(error)) return
         call check(error, z%count(), 5, 'entries'); if (allocated(error)) return
         call z%get_entry(5, e)
         call check(error, e%method == zip_method_deflated .and. e%size == 100000 .and. &
@@ -368,7 +394,7 @@ contains
         call z%test(stat=ist)
         call check(error, ist, ZIP_OK, 'test')
         call z%close()
-    end subroutine test_deflated
+    end subroutine check_deflated_files
 
     !> Each malformed fixture fails with a specific code, either when opened
     !> or (if the damage is inside an entry) when its entries are tested.
@@ -398,7 +424,15 @@ contains
             case_t('bad_crc.zip',                 ZIP_OK, ZIP_ERR_CRC), &
             case_t('unknown_method.zip',          ZIP_OK, ZIP_ERR_UNSUPPORTED), &
             case_t('impossible_ratio.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
-            case_t('bad_deflate_data.zip',        ZIP_OK, ZIP_ERR_FORMAT) ]
+            case_t('bad_deflate_data.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('zip64_bad_record_signature.zip', ZIP_ERR_FORMAT,  0), &
+            case_t('zip64_bad_record_size.zip',   ZIP_ERR_FORMAT,      0), &
+            case_t('zip64_multi_disk.zip',        ZIP_ERR_UNSUPPORTED, 0), &
+            case_t('zip64_huge_count.zip',        ZIP_ERR_FORMAT,      0), &
+            case_t('zip64_value_out_of_range.zip', ZIP_ERR_FORMAT,     0), &
+            case_t('zip64_missing_extra.zip',     ZIP_ERR_FORMAT,      0), &
+            case_t('zip64_short_extra.zip',       ZIP_ERR_FORMAT,      0), &
+            case_t('zip64_local_mismatch.zip',    ZIP_OK, ZIP_ERR_FORMAT) ]
         type(zip_archive) :: z
         type(case_t) :: c
         character(len=:), allocatable :: msg, f

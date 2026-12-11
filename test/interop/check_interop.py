@@ -4,15 +4,22 @@ Run from the repository root with:  pixi run -e py interop
 
 1. Generates input files (text, CSV, random bytes) under test/tmp/interop/.
 2. Runs example/interop_write.f90, which writes level0.zip .. level9.zip
-   containing those inputs and the library's own sources.
+   containing those inputs and the library's own sources, zip64.zip (the
+   same with ZIP64 records forced) and many.zip (70000 entries, which
+   needs a ZIP64 end record).
 3. Checks that Python's zipfile reads every archive, every CRC matches and
    every entry has the expected contents, name, type and method.
 4. Compares the compressed size of each level with zlib at the same level:
    the total must be within 10 percent.
 
+With ZIP_LARGE_TESTS=1 it also writes and checks large.zip: entries over
+4 GiB, stored and deflated, and an entry at an offset past 4 GiB (about
+4.5 GB of disk).
+
 Exits with status 1 if any check fails.
 """
 
+import os
 import pathlib
 import random
 import shutil
@@ -69,8 +76,9 @@ def zlib_size(data, level):
     return len(c.compress(data) + c.flush())
 
 
-def check_level(level, files):
-    path = OUT / f"level{level}.zip"
+def check_level(level, files, path=None):
+    if path is None:
+        path = OUT / f"level{level}.zip"
     with zipfile.ZipFile(path) as zf:
         bad = zf.testzip()
         if bad is not None:
@@ -117,6 +125,60 @@ def check_level(level, files):
     return ours, theirs
 
 
+def check_zip64(files):
+    path = OUT / "zip64.zip"
+    check_level(6, files, path)
+    data = path.read_bytes()
+    if data.count(b"PK\x06\x06") != 1 or data.count(b"PK\x06\x07") != 1:
+        fail(f"{path}: expected one ZIP64 end record and locator")
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            if info.extract_version < 45:
+                fail(f"{path}: {info.filename} has version needed {info.extract_version}")
+
+
+def check_many():
+    path = OUT / "many.zip"
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        if len(names) != 70000:
+            fail(f"{path}: {len(names)} entries, expected 70000")
+            return
+        for i in (1, 65535, 65536, 70000):
+            name = f"m/{i}.txt"
+            if zf.read(name) != name.encode():
+                fail(f"{path}: contents of {name}")
+    if b"PK\x06\x06" not in path.read_bytes()[-200:]:
+        fail(f"{path}: no ZIP64 end record")
+
+
+def check_large(fpm):
+    subprocess.run([fpm, "run", "--profile", "release", "--example", "interop_write", "--",
+                    "--large", OUT.as_posix()], check=True)
+    path = OUT / "large.zip"
+    big = 4 * 1024**3 + 12345
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+        if [i.filename for i in infos] != ["stored.bin", "deflated.bin", "after.txt"]:
+            fail(f"{path}: names")
+            return
+        if infos[0].file_size != big or infos[0].compress_size != big:
+            fail(f"{path}: stored sizes")
+        if infos[1].file_size != big or infos[2].header_offset <= 2**32:
+            fail(f"{path}: deflated size or offset")
+        bad = zf.testzip()
+        if bad is not None:
+            fail(f"{path}: bad CRC or data in {bad}")
+        if zf.read("after.txt") != b"after\n":
+            fail(f"{path}: after.txt")
+    if shutil.which("unzip"):
+        r = subprocess.run(["unzip", "-tqq", str(path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
+    path.unlink()
+    print("large.zip (over 4 GiB): checked")
+
+
 def main():
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -139,6 +201,12 @@ def main():
         print(f"{level:>5} {ours:>12} {theirs:>12} {ratio:>7.3f}")
         if ratio > TOLERANCE:
             fail(f"level {level}: {ratio:.3f} times zlib's size (limit {TOLERANCE})")
+
+    check_zip64(files)
+    check_many()
+    print("zip64.zip (forced ZIP64) and many.zip (70000 entries): checked")
+    if os.environ.get("ZIP_LARGE_TESTS") == "1":
+        check_large(fpm)
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")
