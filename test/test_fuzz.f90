@@ -19,15 +19,17 @@ module test_fuzz
 
 contains
 
+    !> Collect the robustness (fuzz) tests.
     subroutine collect_fuzz_tests(testsuite)
-        type(unittest_type), allocatable, intent(out) :: testsuite(:)
+        type(unittest_type), allocatable, intent(out) :: testsuite(:)  !! the tests in this suite
         testsuite = [ &
             new_unittest('truncation', test_truncation), &
             new_unittest('byte-corruption', test_corruption) ]
     end subroutine collect_fuzz_tests
 
+    !> Whole contents of a file, as bytes.
     function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path
+        character(len=*), intent(in) :: path  !! file to read
         integer(int8), allocatable :: b(:)
         integer :: iunit, n
         open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
@@ -37,9 +39,10 @@ contains
         close(iunit)
     end function read_file_bytes
 
+    !> Create (or replace) a file containing `b`.
     subroutine write_file_bytes(path, b)
-        character(len=*), intent(in) :: path
-        integer(int8), intent(in) :: b(:)
+        character(len=*), intent(in) :: path  !! file to write
+        integer(int8), intent(in) :: b(:)  !! contents
         integer :: iunit
         open(newunit=iunit, file=path, status='replace', access='stream', form='unformatted', action='write')
         write(iunit) b
@@ -50,7 +53,7 @@ contains
     !> ignored; only a crash would fail. Returns the number of entries whose
     !> data was extracted successfully (used to check the harness works).
     integer function exercise(path) result(n_ok)
-        character(len=*), intent(in) :: path
+        character(len=*), intent(in) :: path  !! archive to exercise
         type(zip_archive) :: z
         type(zip_entry) :: e
         integer(int8), allocatable :: b(:)
@@ -75,8 +78,9 @@ contains
         call z%close()
     end function exercise
 
+    !> Archives cut off at every possible length.
     subroutine test_truncation(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8), allocatable :: orig(:)
         integer :: k, n, ist, n_ok
         character(len=:), allocatable :: path
@@ -98,8 +102,9 @@ contains
         end do
     end subroutine test_truncation
 
+    !> Archives with each byte replaced by 0x00, 0xFF, 0x7F and 0x80.
     subroutine test_corruption(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8), parameter :: values(4) = [0_int8, -1_int8, 127_int8, -127_int8 - 1_int8]
         integer(int8), allocatable :: orig(:), mutated(:)
         integer :: k, p, v, ist

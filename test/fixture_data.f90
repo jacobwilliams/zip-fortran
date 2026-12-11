@@ -16,18 +16,19 @@ contains
 
     !> Path of a committed fixture, e.g. fixture('stored.zip').
     pure function fixture(name) result(path)
-        character(len=*), intent(in) :: name
+        character(len=*), intent(in) :: name  !! file name inside test/fixtures/, e.g. 'stored.zip'
         character(len=:), allocatable :: path
         path = fixture_dir//name
     end function fixture
 
     !> Path in the (gitignored) scratch directory.
     pure function scratch(name) result(path)
-        character(len=*), intent(in) :: name
+        character(len=*), intent(in) :: name  !! file name inside test/tmp/
         character(len=:), allocatable :: path
         path = scratch_dir//name
     end function scratch
 
+    !> Contents of hello.txt.
     pure function hello_text() result(s)
         character(len=:), allocatable :: s
         s = 'Hello, World!'//achar(10)
@@ -60,6 +61,7 @@ contains
             //achar(230)//achar(151)//achar(165)//achar(230)//achar(156)//achar(172)//'.txt'
     end function utf8_name
 
+    !> Contents of the entry in utf8.zip.
     pure function utf8_text() result(s)
         character(len=:), allocatable :: s
         s = 'unicode'//achar(10)

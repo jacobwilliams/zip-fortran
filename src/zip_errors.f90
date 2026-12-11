@@ -31,28 +31,31 @@ module zip_errors
 
 contains
 
+    !> True if no error is recorded.
     elemental logical function zip_error_ok(self)
-        class(zip_error), intent(in) :: self
+        class(zip_error), intent(in) :: self  !! the error to inspect
         zip_error_ok = self%code == ZIP_OK
     end function zip_error_ok
 
+    !> Record an error, replacing any previous one.
     pure subroutine zip_error_set(self, code, message)
-        class(zip_error), intent(inout) :: self
-        integer, intent(in) :: code
-        character(len=*), intent(in) :: message
+        class(zip_error), intent(inout) :: self  !! the error to set
+        integer, intent(in) :: code  !! one of the ZIP_ERR_* codes
+        character(len=*), intent(in) :: message  !! details, e.g. the entry or file involved
         self%code = code
         self%message = message
     end subroutine zip_error_set
 
+    !> Reset to "no error".
     pure subroutine zip_error_clear(self)
-        class(zip_error), intent(inout) :: self
+        class(zip_error), intent(inout) :: self  !! the error to clear
         self%code = ZIP_OK
         if (allocated(self%message)) deallocate(self%message)
     end subroutine zip_error_clear
 
     !> Short name of an error code, e.g. for log messages.
     pure function zip_error_name(code) result(name)
-        integer, intent(in) :: code
+        integer, intent(in) :: code  !! a ZIP_OK or ZIP_ERR_* code
         character(len=:), allocatable :: name
         select case (code)
         case (ZIP_OK);              name = 'ok'
@@ -71,9 +74,9 @@ contains
     !> Copy an error into a public routine's optional `stat`/`errmsg` arguments.
     !> `errmsg` is only allocated when there is an error.
     pure subroutine zip_error_report(err, stat, errmsg)
-        type(zip_error), intent(in) :: err
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        type(zip_error), intent(in) :: err  !! the error to report (may be ZIP_OK)
+        integer, intent(out), optional :: stat  !! receives `err%code`
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! receives a description, if there is an error
         if (present(stat)) stat = err%code
         if (present(errmsg) .and. err%code /= ZIP_OK) then
             if (allocated(err%message)) then

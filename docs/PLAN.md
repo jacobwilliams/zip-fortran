@@ -269,3 +269,11 @@ Lessons from implementation that aren't obvious from the code:
 - **`-128_int8` doesn't compile.** It is a minus sign applied to `128_int8`, which overflows. Write `-127_int8 - 1_int8`.
 - **Validate before allocating.** Sizes in headers are untrusted. An entry is fully checked (`prepare_entry`) before memory is allocated from its declared size or an output file is created.
 - **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
+
+## Coding conventions
+
+- **Documentation (FORD style):**
+  - Every procedure, including private ones, test procedures and interface bodies, has a `!>` docstring directly above it.
+  - Every dummy argument is declared on its own line, with an inline `!!` comment saying what it is.
+- **Line length:** lines stay within the free-form limit of 132 characters, comments included.
+- **Indentation:** 4 spaces, as set in the editor workspace.

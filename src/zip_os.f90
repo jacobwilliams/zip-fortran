@@ -25,16 +25,19 @@ module zip_os
     public :: zip_file_exists
 
     interface
+        !> C `int rename(const char *old, const char *new)`. Returns 0 on success.
         function c_rename(old, new) bind(C, name='rename') result(r)
             import :: c_int, c_char
-            character(kind=c_char), dimension(*), intent(in) :: old, new
+            character(kind=c_char), dimension(*), intent(in) :: old  !! current path, null-terminated
+            character(kind=c_char), dimension(*), intent(in) :: new  !! new path, null-terminated
             integer(c_int) :: r
         end function c_rename
 
+        !> C `int mkdir(const char *path, mode_t mode)`. Returns 0 on success.
         function c_mkdir(path, mode) bind(C, name='mkdir') result(r)
             import :: c_int, c_char
-            character(kind=c_char), dimension(*), intent(in) :: path
-            integer(c_int), value :: mode
+            character(kind=c_char), dimension(*), intent(in) :: path  !! directory to create, null-terminated
+            integer(c_int), value :: mode  !! permission bits (ignored on Windows)
             integer(c_int) :: r
         end function c_mkdir
     end interface
@@ -47,15 +50,16 @@ contains
     !> Rename (move) a file. Fails if `new` exists on Windows, but replaces it
     !> on POSIX: callers needing identical behavior must delete `new` first.
     subroutine zip_rename_file(old, new, stat)
-        character(len=*), intent(in) :: old, new
-        integer, intent(out) :: stat
+        character(len=*), intent(in) :: old  !! existing file
+        character(len=*), intent(in) :: new  !! name to give it
+        integer, intent(out) :: stat  !! 0 on success, nonzero on failure
         stat = int(c_rename(old//c_null_char, new//c_null_char))
     end subroutine zip_rename_file
 
     !> Create one directory (not its parents). Succeeds if it already exists.
     subroutine zip_make_dir(path, stat)
-        character(len=*), intent(in) :: path
-        integer, intent(out) :: stat
+        character(len=*), intent(in) :: path  !! directory to create; its parent must exist
+        integer, intent(out) :: stat  !! 0 if the directory exists afterwards, nonzero otherwise
         stat = int(c_mkdir(path//c_null_char, default_dir_mode))
         if (stat /= 0) then
             if (zip_dir_exists(path)) stat = 0
@@ -64,8 +68,8 @@ contains
 
     !> Delete a file. `stat` is nonzero if it did not exist or could not be removed.
     subroutine zip_delete_file(path, stat)
-        character(len=*), intent(in) :: path
-        integer, intent(out) :: stat
+        character(len=*), intent(in) :: path  !! file to delete
+        integer, intent(out) :: stat  !! 0 on success, nonzero on failure
         integer :: iunit
         open(newunit=iunit, file=path, status='old', iostat=stat)
         if (stat /= 0) return
@@ -74,14 +78,14 @@ contains
 
     !> True if `path` names an existing file.
     logical function zip_file_exists(path) result(exists)
-        character(len=*), intent(in) :: path
+        character(len=*), intent(in) :: path  !! file to look for
         inquire(file=path, exist=exists)
     end function zip_file_exists
 
     !> True if `path` is a directory we can create files in.
     !> (INQUIRE on a directory is not portable, so probe by creating a file.)
     logical function zip_dir_exists(path) result(exists)
-        character(len=*), intent(in) :: path
+        character(len=*), intent(in) :: path  !! directory to look for
         integer :: iunit, ios
         open(newunit=iunit, file=path//'/.zip_fortran_probe', status='replace', &
              access='stream', form='unformatted', action='write', iostat=ios)

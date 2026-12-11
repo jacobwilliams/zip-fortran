@@ -12,8 +12,9 @@ module test_read
 
 contains
 
+    !> Collect the archive-reading tests.
     subroutine collect_read_tests(testsuite)
-        type(unittest_type), allocatable, intent(out) :: testsuite(:)
+        type(unittest_type), allocatable, intent(out) :: testsuite(:)  !! the tests in this suite
         testsuite = [ &
             new_unittest('list-stored', test_list_stored), &
             new_unittest('extract-string', test_extract_string), &
@@ -38,24 +39,28 @@ contains
 
     ! --- helpers ---------------------------------------------------------------
 
+    !> Open a fixture, failing the test if that does not work.
     subroutine open_ok(z, name, error)
-        type(zip_archive), intent(inout) :: z
-        character(len=*), intent(in) :: name
-        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive), intent(inout) :: z  !! archive object to open
+        character(len=*), intent(in) :: name  !! fixture file name
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer :: ist
         character(len=:), allocatable :: msg
         call z%open(fixture(name), stat=ist, errmsg=msg)
         if (ist /= ZIP_OK) call test_failed(error, 'cannot open '//name//': '//msg)
     end subroutine open_ok
 
+    !> True if two byte arrays have the same size and contents.
     logical function same_bytes(a, b)
-        integer(int8), intent(in) :: a(:), b(:)
+        integer(int8), intent(in) :: a(:)  !! first array
+        integer(int8), intent(in) :: b(:)  !! second array
         same_bytes = size(a) == size(b)
         if (same_bytes) same_bytes = all(a == b)
     end function same_bytes
 
+    !> Whole contents of a file, as bytes.
     function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path
+        character(len=*), intent(in) :: path  !! file to read
         integer(int8), allocatable :: b(:)
         integer :: iunit, n
         open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
@@ -67,8 +72,9 @@ contains
 
     ! --- tests -----------------------------------------------------------------
 
+    !> Names, sizes, flags, times and comments of stored.zip.
     subroutine test_list_stored(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=*), parameter :: names(5) = [character(len=15) :: &
@@ -97,8 +103,9 @@ contains
         call z%close()
     end subroutine test_list_stored
 
+    !> Extract an entry to a string.
     subroutine test_extract_string(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         character(len=:), allocatable :: s
         integer :: ist
@@ -109,8 +116,9 @@ contains
         call z%close()
     end subroutine test_extract_string
 
+    !> Extract entries to byte arrays, including one larger than an I/O chunk.
     subroutine test_extract_bytes(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer(int8), allocatable :: b(:)
         integer :: ist
@@ -125,8 +133,9 @@ contains
         call z%close()
     end subroutine test_extract_bytes
 
+    !> Extract an entry to a file.
     subroutine test_extract_file(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer :: ist
         character(len=:), allocatable :: msg
@@ -140,8 +149,9 @@ contains
         call z%close()
     end subroutine test_extract_file
 
+    !> Extract an entry by its number instead of its name.
     subroutine test_extract_by_index(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         character(len=:), allocatable :: s
         integer :: ist
@@ -152,8 +162,9 @@ contains
         call z%close()
     end subroutine test_extract_by_index
 
+    !> An empty file and a directory entry extract to empty strings.
     subroutine test_extract_empty_and_dir(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         character(len=:), allocatable :: s
         integer :: ist
@@ -165,8 +176,9 @@ contains
         call z%close()
     end subroutine test_extract_empty_and_dir
 
+    !> test() passes on a good archive.
     subroutine test_test_all(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer :: ist
         call open_ok(z, 'stored.zip', error); if (allocated(error)) return
@@ -175,8 +187,9 @@ contains
         call z%close()
     end subroutine test_test_all
 
+    !> Lookups of missing names and indices fail cleanly; near-miss names do not match.
     subroutine test_not_found(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s, msg
@@ -196,8 +209,9 @@ contains
         call z%close()
     end subroutine test_not_found
 
+    !> extract needs exactly one destination.
     subroutine test_bad_arguments(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         character(len=:), allocatable :: s
         integer(int8), allocatable :: b(:)
@@ -210,8 +224,9 @@ contains
         call z%close()
     end subroutine test_bad_arguments
 
+    !> Using a closed archive, opening twice, missing files, last_error and reuse.
     subroutine test_state_errors(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         character(len=:), allocatable :: s, msg
         integer :: ist
@@ -242,8 +257,9 @@ contains
         call z%close()
     end subroutine test_state_errors
 
+    !> An archive with no entries.
     subroutine test_empty_archive(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer :: ist
         call open_ok(z, 'empty.zip', error); if (allocated(error)) return
@@ -253,8 +269,9 @@ contains
         call z%close()
     end subroutine test_empty_archive
 
+    !> Entry names flagged as UTF-8 are returned as their UTF-8 bytes.
     subroutine test_utf8(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s
@@ -269,8 +286,9 @@ contains
         call z%close()
     end subroutine test_utf8
 
+    !> Archive and entry comments.
     subroutine test_comments(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         call open_ok(z, 'comments.zip', error); if (allocated(error)) return
@@ -280,8 +298,9 @@ contains
         call z%close()
     end subroutine test_comments
 
+    !> An archive with data prepended (like a self-extractor) is read correctly.
     subroutine test_prefixed(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer(int8), allocatable :: b(:)
         integer :: ist
@@ -294,8 +313,9 @@ contains
         call z%close()
     end subroutine test_prefixed
 
+    !> Entries written with data descriptors (sizes after the data).
     subroutine test_descriptor(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer(int8), allocatable :: b(:)
         character(len=:), allocatable :: s
@@ -308,8 +328,9 @@ contains
         call z%close()
     end subroutine test_descriptor
 
+    !> Encrypted entries are listed but not extracted.
     subroutine test_encrypted(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s
@@ -324,7 +345,7 @@ contains
 
     !> Phase 1: deflated archives can be listed; extraction comes in Phase 2.
     subroutine test_deflated_listing(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         type(zip_entry) :: e
         character(len=:), allocatable :: s
@@ -342,7 +363,7 @@ contains
     !> Each malformed fixture fails with a specific code, either when opened
     !> or (if the damage is inside an entry) when its entries are tested.
     subroutine test_malformed(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type :: case_t
             character(len=40) :: file
             integer :: open_code    !! expected from open
@@ -390,7 +411,7 @@ contains
 
     !> A failed extraction to a file must not leave a partial file behind.
     subroutine test_no_partial_output(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         type(zip_archive) :: z
         integer :: ist
         call zip_make_dir('test/tmp', ist)

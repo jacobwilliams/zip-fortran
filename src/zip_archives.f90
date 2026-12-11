@@ -77,11 +77,11 @@ contains
 
     !> Open an archive. `mode` is 'r' (read, default); 'w' and 'a' come later.
     subroutine za_open(self, filename, mode, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        character(len=*), intent(in) :: filename
-        character(len=*), intent(in), optional :: mode
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! the archive object; must not already be open
+        character(len=*), intent(in) :: filename  !! path of the ZIP file
+        character(len=*), intent(in), optional :: mode  !! 'r' to read (default); 'w' and 'a' are not available yet
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
         type(eocd_record) :: eocd
         character(len=1) :: m
@@ -119,10 +119,11 @@ contains
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_open
 
+    !> Close the archive and release its memory.
     subroutine za_close(self, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! the archive to close (closing a closed archive is fine)
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         call self%err%clear()
         call close_quietly(self)
         call zip_error_report(self%err, stat, errmsg)
@@ -130,7 +131,7 @@ contains
 
     !> Release everything; never fails.
     subroutine close_quietly(self)
-        class(zip_archive), intent(inout) :: self
+        class(zip_archive), intent(inout) :: self  !! the archive to reset
         integer :: ios
         if (self%opened) close(self%unit, iostat=ios)
         self%opened = .false.
@@ -144,8 +145,9 @@ contains
         if (allocated(self%filename)) deallocate(self%filename)
     end subroutine close_quietly
 
+    !> True if the archive is open.
     logical function za_is_open(self)
-        class(zip_archive), intent(in) :: self
+        class(zip_archive), intent(in) :: self  !! the archive
         za_is_open = self%opened
     end function za_is_open
 
@@ -155,25 +157,26 @@ contains
 
     !> Number of entries (0 if not open).
     integer function za_count(self)
-        class(zip_archive), intent(in) :: self
+        class(zip_archive), intent(in) :: self  !! the archive
         za_count = 0
         if (allocated(self%records)) za_count = size(self%records)
     end function za_count
 
     !> Archive comment ('' if none or not open).
     function za_get_comment(self) result(comment)
-        class(zip_archive), intent(in) :: self
+        class(zip_archive), intent(in) :: self  !! the archive
         character(len=:), allocatable :: comment
         comment = ''
         if (allocated(self%comment)) comment = self%comment
     end function za_get_comment
 
+    !> Describe entry number `index`.
     subroutine za_get_entry(self, index, entry, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: index
-        type(zip_entry), intent(out) :: entry
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! an open archive
+        integer, intent(in) :: index  !! 1-based entry number
+        type(zip_entry), intent(out) :: entry  !! receives the description of the entry
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
         call self%err%clear()
         if (check_index(self, index)) then
@@ -197,8 +200,8 @@ contains
     !> Index of the entry called `name`, or 0 if there is none. If several
     !> entries share a name, the last one wins (as in other ZIP tools).
     integer function za_find(self, name)
-        class(zip_archive), intent(in) :: self
-        character(len=*), intent(in) :: name
+        class(zip_archive), intent(in) :: self  !! the archive
+        character(len=*), intent(in) :: name  !! exact entry name (case-sensitive)
         integer :: slot, mask
         za_find = 0
         if (.not. allocated(self%hash_slots)) return
@@ -215,14 +218,16 @@ contains
         end do
     end function za_find
 
+    !> True if there is an entry called `name`.
     logical function za_has_entry(self, name)
-        class(zip_archive), intent(in) :: self
-        character(len=*), intent(in) :: name
+        class(zip_archive), intent(in) :: self  !! the archive
+        character(len=*), intent(in) :: name  !! exact entry name (case-sensitive)
         za_has_entry = self%find(name) > 0
     end function za_has_entry
 
+    !> The error from the most recent call on this archive (code ZIP_OK if it succeeded).
     function za_last_error(self) result(err)
-        class(zip_archive), intent(in) :: self
+        class(zip_archive), intent(in) :: self  !! the archive
         type(zip_error) :: err
         err = self%err
     end function za_last_error
@@ -233,13 +238,13 @@ contains
 
     !> Extract the entry called `name` to exactly one of: a file, a string, a byte array.
     subroutine za_extract_name(self, name, to_file, to_string, to_bytes, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        character(len=*), intent(in) :: name
-        character(len=*), intent(in), optional :: to_file
-        character(len=:), allocatable, intent(out), optional :: to_string
-        integer(int8), allocatable, intent(out), optional :: to_bytes(:)
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! an open archive
+        character(len=*), intent(in) :: name  !! exact name of the entry to extract
+        character(len=*), intent(in), optional :: to_file  !! write the data to this file (replaced if it exists)
+        character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
+        integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         integer :: i
 
         call self%err%clear()
@@ -256,13 +261,13 @@ contains
 
     !> Extract entry number `index` (1-based); same destinations as by name.
     subroutine za_extract_index(self, index, to_file, to_string, to_bytes, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: index
-        character(len=*), intent(in), optional :: to_file
-        character(len=:), allocatable, intent(out), optional :: to_string
-        integer(int8), allocatable, intent(out), optional :: to_bytes(:)
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! an open archive
+        integer, intent(in) :: index  !! 1-based number of the entry to extract
+        character(len=*), intent(in), optional :: to_file  !! write the data to this file (replaced if it exists)
+        character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
+        integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
         call self%err%clear()
         if (check_index(self, index)) call extract_to(self, index, to_file, to_string, to_bytes)
@@ -272,9 +277,9 @@ contains
     !> Check the CRC of every entry without writing anything.
     !> Stops at the first bad entry.
     subroutine za_test(self, stat, errmsg)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(zip_archive), intent(inout) :: self  !! an open archive
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         type(sink_type) :: sink
         integer(int64) :: data_offset
         integer :: i
@@ -293,12 +298,13 @@ contains
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_test
 
+    !> Extract entry i to the one destination given; sets the archive's error on failure.
     subroutine extract_to(self, i, to_file, to_string, to_bytes)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: i
-        character(len=*), intent(in), optional :: to_file
-        character(len=:), allocatable, intent(out), optional :: to_string
-        integer(int8), allocatable, intent(out), optional :: to_bytes(:)
+        class(zip_archive), intent(inout) :: self  !! an open archive
+        integer, intent(in) :: i  !! valid 1-based entry number
+        character(len=*), intent(in), optional :: to_file  !! write the data to this file (replaced if it exists)
+        character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
+        integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
 
         type(sink_type) :: sink
         integer(int64) :: data_offset
@@ -356,9 +362,9 @@ contains
     !> compressed data is known to lie inside the file, so they are safe to
     !> allocate from.
     subroutine prepare_entry(self, i, data_offset)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: i
-        integer(int64), intent(out) :: data_offset
+        class(zip_archive), intent(inout) :: self  !! an open archive; its error is set on failure
+        integer, intent(in) :: i  !! valid 1-based entry number
+        integer(int64), intent(out) :: data_offset  !! 0-based offset of the entry's data (-1 on failure)
 
         data_offset = -1
         associate (r => self%records(i))
@@ -387,10 +393,10 @@ contains
     !> Read entry i's data (prepared by prepare_entry), check its CRC, and
     !> send it to `sink`.
     subroutine stream_entry(self, i, data_offset, sink)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: i
-        integer(int64), intent(in) :: data_offset
-        type(sink_type), intent(inout) :: sink
+        class(zip_archive), intent(inout) :: self  !! an open archive; its error is set on failure
+        integer, intent(in) :: i  !! valid 1-based entry number, already prepared
+        integer(int64), intent(in) :: data_offset  !! 0-based offset of the entry's data, from prepare_entry
+        type(sink_type), intent(inout) :: sink  !! where the data goes
 
         integer(int8), allocatable :: chunk(:)
         integer(int64) :: done, n, crc
@@ -416,10 +422,11 @@ contains
         end associate
     end subroutine stream_entry
 
+    !> Send the next piece of extracted data to the sink.
     subroutine sink_write(self, sink, data)
-        class(zip_archive), intent(inout) :: self
-        type(sink_type), intent(inout) :: sink
-        integer(int8), intent(in) :: data(:)
+        class(zip_archive), intent(inout) :: self  !! the archive; its error is set on failure
+        type(sink_type), intent(inout) :: sink  !! where the data goes
+        integer(int8), intent(in) :: data(:)  !! next piece of uncompressed data
         integer :: ios
         character(len=256) :: iomsg
 
@@ -442,9 +449,10 @@ contains
     ! helpers
     ! ------------------------------------------------------------------------
 
+    !> True if the archive is open and `index` names an entry; otherwise sets the error.
     logical function check_index(self, index) result(ok)
-        class(zip_archive), intent(inout) :: self
-        integer, intent(in) :: index
+        class(zip_archive), intent(inout) :: self  !! the archive; its error is set if the index is not usable
+        integer, intent(in) :: index  !! 1-based entry number to check
         ok = .false.
         if (.not. self%opened) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open')
@@ -457,7 +465,7 @@ contains
 
     !> Hash table over entry names: power-of-two size, at most half full.
     subroutine build_index(self)
-        class(zip_archive), intent(inout) :: self
+        class(zip_archive), intent(inout) :: self  !! an archive whose records have been read
         integer :: n, i, slot, mask
         n = 16
         do while (n < 2 * size(self%records))
@@ -479,7 +487,7 @@ contains
 
     !> FNV-1a, folded to a non-negative default integer.
     pure integer function name_hash(s)
-        character(len=*), intent(in) :: s
+        character(len=*), intent(in) :: s  !! entry name
         integer(int64) :: h
         integer :: i
         h = int(z'811C9DC5', int64)
@@ -489,14 +497,16 @@ contains
         name_hash = int(iand(h, int(huge(0), int64)))
     end function name_hash
 
+    !> True if an entry name denotes a directory (ends with '/').
     pure logical function is_dir_name(name)
-        character(len=*), intent(in) :: name
+        character(len=*), intent(in) :: name  !! entry name
         is_dir_name = .false.
         if (len(name) > 0) is_dir_name = name(len(name):len(name)) == '/'
     end function is_dir_name
 
+    !> Decimal representation of an integer, without padding.
     pure function itoa(i) result(s)
-        integer, intent(in) :: i
+        integer, intent(in) :: i  !! value to format
         character(len=:), allocatable :: s
         character(len=16) :: buf
         write(buf, '(i0)') i

@@ -46,8 +46,8 @@ contains
 
     !> Continue a CRC-32 over `buf`. Pass crc = 0 to start a new one.
     pure function crc32_update(crc, buf) result(crc_out)
-        integer(int64), intent(in) :: crc
-        integer(int8), intent(in) :: buf(:)
+        integer(int64), intent(in) :: crc  !! CRC so far (0 to start)
+        integer(int8), intent(in) :: buf(:)  !! next bytes of data
         integer(int64) :: crc_out
 
         integer(int32) :: c, one
@@ -71,8 +71,9 @@ contains
 
     contains
 
+        !> Unsigned value (0..255) of buf(k).
         pure integer(int32) function b(k)
-            integer, intent(in) :: k
+            integer, intent(in) :: k  !! 1-based index into buf
             b = iand(int(buf(k), int32), 255_int32)
         end function b
 
@@ -80,8 +81,8 @@ contains
 
     !> CRC-32 of a character string (one byte per character).
     pure function crc32_string(s, crc) result(crc_out)
-        character(len=*), intent(in) :: s
-        integer(int64), intent(in), optional :: crc
+        character(len=*), intent(in) :: s  !! data
+        integer(int64), intent(in), optional :: crc  !! CRC so far, to continue one (default: start a new CRC)
         integer(int64) :: crc_out
         integer, parameter :: chunk = 4096
         integer(int8) :: buf(chunk)
@@ -100,7 +101,7 @@ contains
 
     !> The int32 with the same low 32 bits as `u`.
     pure integer(int32) function u32_to_i32(u)
-        integer(int64), intent(in) :: u
+        integer(int64), intent(in) :: u  !! value whose low 32 bits are used
         integer(int64) :: w
         w = iand(u, int(z'FFFFFFFF', int64))
         if (w > huge(0_int32)) w = w - 2_int64**32

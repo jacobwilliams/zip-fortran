@@ -11,8 +11,9 @@ module test_crc32
 
 contains
 
+    !> Collect the CRC-32 tests.
     subroutine collect_crc32_tests(testsuite)
-        type(unittest_type), allocatable, intent(out) :: testsuite(:)
+        type(unittest_type), allocatable, intent(out) :: testsuite(:)  !! the tests in this suite
         testsuite = [ &
             new_unittest('known-values', test_known_values), &
             new_unittest('empty', test_empty), &
@@ -22,7 +23,7 @@ contains
 
     !> Bitwise CRC-32: slow, obviously correct.
     pure function reference_crc(buf) result(crc)
-        integer(int8), intent(in) :: buf(:)
+        integer(int8), intent(in) :: buf(:)  !! data
         integer(int64) :: crc
         integer(int64), parameter :: poly = int(z'EDB88320', int64), mask = int(z'FFFFFFFF', int64)
         integer :: i, k
@@ -42,7 +43,8 @@ contains
 
     !> Deterministic pseudo-random bytes.
     pure function pseudo_random(n, seed) result(b)
-        integer, intent(in) :: n, seed
+        integer, intent(in) :: n  !! number of bytes
+        integer, intent(in) :: seed  !! seed; equal seeds give equal sequences
         integer(int8) :: b(n)
         integer(int64) :: x
         integer :: i
@@ -53,8 +55,9 @@ contains
         end do
     end function pseudo_random
 
+    !> Published CRC-32 check values.
     subroutine test_known_values(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         call check(error, crc32_string('123456789'), int(z'CBF43926', int64), 'check value')
         if (allocated(error)) return
         call check(error, crc32_string('The quick brown fox jumps over the lazy dog'), int(z'414FA339', int64), 'fox')
@@ -62,8 +65,9 @@ contains
         call check(error, crc32_string('Hello, World!'//achar(10)), int(z'B4E89E84', int64), 'hello fixture')
     end subroutine test_known_values
 
+    !> CRC of no data, and updating with no data.
     subroutine test_empty(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8) :: none(0)
         call check(error, crc32_update(0_int64, none), 0_int64, 'CRC of nothing is 0')
         if (allocated(error)) return
@@ -72,7 +76,7 @@ contains
 
     !> Every length 0..64 (all tail lengths of the 8-byte loop), plus a long buffer.
     subroutine test_matches_reference(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8), allocatable :: buf(:)
         integer :: n
         do n = 0, 64
@@ -86,7 +90,7 @@ contains
 
     !> Splitting the input anywhere must not change the result.
     subroutine test_incremental(error)
-        type(error_type), allocatable, intent(out) :: error
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
         integer(int8), allocatable :: buf(:)
         integer(int64) :: whole, part
         integer :: k

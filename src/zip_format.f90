@@ -63,8 +63,10 @@ contains
     ! DOS date/time
     ! ------------------------------------------------------------------------
 
+    !> Decode a DOS time and date into a calendar date/time.
     pure function dos_to_datetime(dos_time, dos_date) result(dt)
-        integer, intent(in) :: dos_time, dos_date
+        integer, intent(in) :: dos_time  !! DOS time: hour<<11 | minute<<5 | second/2
+        integer, intent(in) :: dos_date  !! DOS date: (year-1980)<<9 | month<<5 | day
         type(zip_datetime) :: dt
         dt%second = 2 * iand(dos_time, 31)
         dt%minute = iand(shiftr(dos_time, 5), 63)
@@ -77,8 +79,9 @@ contains
     !> Encode a date/time in DOS format. Years outside 1980..2107 are clamped,
     !> and seconds are rounded down to an even number (DOS resolution).
     pure subroutine datetime_to_dos(dt, dos_time, dos_date)
-        type(zip_datetime), intent(in) :: dt
-        integer, intent(out) :: dos_time, dos_date
+        type(zip_datetime), intent(in) :: dt  !! date/time to encode
+        integer, intent(out) :: dos_time  !! DOS time: hour<<11 | minute<<5 | second/2
+        integer, intent(out) :: dos_date  !! DOS date: (year-1980)<<9 | month<<5 | day
         integer :: year
         year = min(max(dt%year, 1980), 2107)
         dos_date = ior(ior(shiftl(year - 1980, 9), shiftl(min(max(dt%month, 1), 12), 5)), min(max(dt%day, 1), 31))
@@ -97,10 +100,10 @@ contains
     !> ends exactly at end of file; failing that, the last one whose comment
     !> fits (tolerates trailing junk).
     subroutine find_eocd(unit, file_size, eocd, err)
-        integer, intent(in) :: unit
-        integer(int64), intent(in) :: file_size
-        type(eocd_record), intent(out) :: eocd
-        type(zip_error), intent(inout) :: err
+        integer, intent(in) :: unit  !! unit of the archive, open for unformatted stream reading
+        integer(int64), intent(in) :: file_size  !! size of the archive file in bytes
+        type(eocd_record), intent(out) :: eocd  !! the record found
+        type(zip_error), intent(inout) :: err  !! set on failure
 
         integer(int8), allocatable :: tail(:)
         integer(int64) :: tail_start
@@ -183,12 +186,12 @@ contains
     !> and every record's `local_offset` has been corrected by the size of any
     !> data prepended to the archive (e.g. a self-extractor stub).
     subroutine parse_central_directory(unit, file_size, eocd, records, cd_start, err)
-        integer, intent(in) :: unit
-        integer(int64), intent(in) :: file_size
-        type(eocd_record), intent(in) :: eocd
-        type(central_record), allocatable, intent(out) :: records(:)
-        integer(int64), intent(out) :: cd_start
-        type(zip_error), intent(inout) :: err
+        integer, intent(in) :: unit  !! unit of the archive, open for unformatted stream reading
+        integer(int64), intent(in) :: file_size  !! size of the archive file in bytes
+        type(eocd_record), intent(in) :: eocd  !! the archive's end-of-central-directory record
+        type(central_record), allocatable, intent(out) :: records(:)  !! one record per entry, in archive order
+        integer(int64), intent(out) :: cd_start  !! actual 0-based offset of the central directory
+        type(zip_error), intent(inout) :: err  !! set on failure
 
         integer(int8), allocatable :: cd(:)
         integer(int64) :: prefix
@@ -237,10 +240,10 @@ contains
 
     !> Parse one central header starting at cd(p); advance p past it.
     subroutine parse_central_header(cd, p, rec, err)
-        integer(int8), intent(in) :: cd(:)
-        integer, intent(inout) :: p
-        type(central_record), intent(out) :: rec
-        type(zip_error), intent(inout) :: err
+        integer(int8), intent(in) :: cd(:)  !! the whole central directory
+        integer, intent(inout) :: p  !! in: 1-based start of the header; out: start of the next one
+        type(central_record), intent(out) :: rec  !! the parsed header
+        type(zip_error), intent(inout) :: err  !! set on failure
 
         integer :: n_name, n_extra, n_comment, q
 
@@ -295,11 +298,12 @@ contains
     !> directory, and return the 0-based offset of the entry's data.
     !> The data must lie entirely before the central directory.
     subroutine read_local_header(unit, file_size, cd_start, rec, data_offset, err)
-        integer, intent(in) :: unit
-        integer(int64), intent(in) :: file_size, cd_start
-        type(central_record), intent(in) :: rec
-        integer(int64), intent(out) :: data_offset
-        type(zip_error), intent(inout) :: err
+        integer, intent(in) :: unit  !! unit of the archive, open for unformatted stream reading
+        integer(int64), intent(in) :: file_size  !! size of the archive file in bytes
+        integer(int64), intent(in) :: cd_start  !! 0-based offset of the central directory
+        type(central_record), intent(in) :: rec  !! central directory record of the entry
+        integer(int64), intent(out) :: data_offset  !! 0-based offset of the entry's data (-1 on failure)
+        type(zip_error), intent(inout) :: err  !! set on failure
 
         integer(int8) :: hdr(local_header_size)
         integer(int8), allocatable :: name(:)
@@ -343,8 +347,9 @@ contains
         end if
     end subroutine read_local_header
 
+    !> Decimal representation of an integer, without padding.
     pure function itoa(i) result(s)
-        integer, intent(in) :: i
+        integer, intent(in) :: i  !! value to format
         character(len=:), allocatable :: s
         character(len=16) :: buf
         write(buf, '(i0)') i
