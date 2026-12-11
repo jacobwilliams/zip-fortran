@@ -1,0 +1,405 @@
+!> Reading archives written by Python's zipfile, and rejecting malformed ones.
+module test_read
+    use testdrive, only: new_unittest, unittest_type, error_type, check, test_failed
+    use zip_kinds, only: int8, int64
+    use zip_fortran
+    use zip_os, only: zip_make_dir, zip_file_exists
+    use fixture_data
+    implicit none
+    private
+
+    public :: collect_read_tests
+
+contains
+
+    subroutine collect_read_tests(testsuite)
+        type(unittest_type), allocatable, intent(out) :: testsuite(:)
+        testsuite = [ &
+            new_unittest('list-stored', test_list_stored), &
+            new_unittest('extract-string', test_extract_string), &
+            new_unittest('extract-bytes', test_extract_bytes), &
+            new_unittest('extract-file', test_extract_file), &
+            new_unittest('extract-by-index', test_extract_by_index), &
+            new_unittest('extract-empty-and-dir', test_extract_empty_and_dir), &
+            new_unittest('test-crc-all', test_test_all), &
+            new_unittest('not-found', test_not_found), &
+            new_unittest('bad-arguments', test_bad_arguments), &
+            new_unittest('state-errors', test_state_errors), &
+            new_unittest('empty-archive', test_empty_archive), &
+            new_unittest('utf8-name', test_utf8), &
+            new_unittest('comments', test_comments), &
+            new_unittest('prefixed-archive', test_prefixed), &
+            new_unittest('data-descriptor', test_descriptor), &
+            new_unittest('encrypted', test_encrypted), &
+            new_unittest('deflated-listing', test_deflated_listing), &
+            new_unittest('malformed', test_malformed), &
+            new_unittest('no-partial-output', test_no_partial_output) ]
+    end subroutine collect_read_tests
+
+    ! --- helpers ---------------------------------------------------------------
+
+    subroutine open_ok(z, name, error)
+        type(zip_archive), intent(inout) :: z
+        character(len=*), intent(in) :: name
+        type(error_type), allocatable, intent(out) :: error
+        integer :: ist
+        character(len=:), allocatable :: msg
+        call z%open(fixture(name), stat=ist, errmsg=msg)
+        if (ist /= ZIP_OK) call test_failed(error, 'cannot open '//name//': '//msg)
+    end subroutine open_ok
+
+    logical function same_bytes(a, b)
+        integer(int8), intent(in) :: a(:), b(:)
+        same_bytes = size(a) == size(b)
+        if (same_bytes) same_bytes = all(a == b)
+    end function same_bytes
+
+    function read_file_bytes(path) result(b)
+        character(len=*), intent(in) :: path
+        integer(int8), allocatable :: b(:)
+        integer :: iunit, n
+        open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
+        inquire(unit=iunit, size=n)
+        allocate(b(n))
+        if (n > 0) read(iunit) b
+        close(iunit)
+    end function read_file_bytes
+
+    ! --- tests -----------------------------------------------------------------
+
+    subroutine test_list_stored(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=*), parameter :: names(5) = [character(len=15) :: &
+            'hello.txt', 'empty.txt', 'dir/', 'dir/binary.bin', 'dir/sub/big.bin']
+        integer(int64), parameter :: sizes(5) = [14_int64, 0_int64, 0_int64, 1024_int64, 100000_int64]
+        integer :: i
+
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call check(error, z%count(), 5, 'entry count'); if (allocated(error)) return
+        call check(error, z%get_comment(), 'stored fixture', 'archive comment'); if (allocated(error)) return
+        do i = 1, 5
+            call z%get_entry(i, e)
+            call check(error, e%name, trim(names(i)), 'name'); if (allocated(error)) return
+            call check(error, e%index, i, 'index'); if (allocated(error)) return
+            call check(error, e%size, sizes(i), 'size of '//e%name); if (allocated(error)) return
+            call check(error, e%compressed_size, sizes(i), 'stored csize of '//e%name); if (allocated(error)) return
+            call check(error, e%method, zip_method_stored, 'method'); if (allocated(error)) return
+            call check(error, e%is_dir .eqv. (i == 3), 'is_dir of '//e%name); if (allocated(error)) return
+            call check(error, .not. e%is_encrypted .and. .not. e%is_utf8, 'flags'); if (allocated(error)) return
+            call check(error, e%mtime%year == 2024 .and. e%mtime%month == 1 .and. e%mtime%day == 2 .and. &
+                              e%mtime%hour == 3 .and. e%mtime%minute == 4 .and. e%mtime%second == 6, 'mtime')
+            if (allocated(error)) return
+        end do
+        call z%get_entry(1, e)
+        call check(error, e%crc, crc32_string(hello_text()), 'crc of hello.txt')
+        call z%close()
+    end subroutine test_list_stored
+
+    subroutine test_extract_string(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s, stat=ist)
+        call check(error, ist, ZIP_OK, 'extract status'); if (allocated(error)) return
+        call check(error, s, hello_text(), 'contents')
+        call z%close()
+    end subroutine test_extract_string
+
+    subroutine test_extract_bytes(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer(int8), allocatable :: b(:)
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract('dir/binary.bin', to_bytes=b, stat=ist)
+        call check(error, ist, ZIP_OK, 'binary status'); if (allocated(error)) return
+        call check(error, same_bytes(b, binary_data()), 'binary contents'); if (allocated(error)) return
+        ! Larger than one I/O chunk:
+        call z%extract('dir/sub/big.bin', to_bytes=b, stat=ist)
+        call check(error, ist, ZIP_OK, 'big status'); if (allocated(error)) return
+        call check(error, same_bytes(b, big_data()), 'big contents')
+        call z%close()
+    end subroutine test_extract_bytes
+
+    subroutine test_extract_file(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer :: ist
+        character(len=:), allocatable :: msg
+        call zip_make_dir('test/tmp', ist)
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract('dir/sub/big.bin', to_file=scratch('big.bin'), stat=ist, errmsg=msg)
+        if (ist /= ZIP_OK) then
+            call test_failed(error, 'extract to file: '//msg); return
+        end if
+        call check(error, same_bytes(read_file_bytes(scratch('big.bin')), big_data()), 'file contents')
+        call z%close()
+    end subroutine test_extract_file
+
+    subroutine test_extract_by_index(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract(1, to_string=s, stat=ist)
+        call check(error, ist, ZIP_OK, 'status'); if (allocated(error)) return
+        call check(error, s, hello_text(), 'contents')
+        call z%close()
+    end subroutine test_extract_by_index
+
+    subroutine test_extract_empty_and_dir(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract('empty.txt', to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. len(s) == 0, 'empty file'); if (allocated(error)) return
+        call z%extract('dir/', to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. len(s) == 0, 'directory entry')
+        call z%close()
+    end subroutine test_extract_empty_and_dir
+
+    subroutine test_test_all(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test() on a good archive')
+        call z%close()
+    end subroutine test_test_all
+
+    subroutine test_not_found(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s, msg
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call check(error, z%find('nope.txt'), 0, 'find missing'); if (allocated(error)) return
+        call check(error, .not. z%has_entry('hello.tx'), 'prefix is not a match'); if (allocated(error)) return
+        call check(error, .not. z%has_entry('hello.txt '), 'trailing blank is not a match'); if (allocated(error)) return
+        call check(error, z%has_entry('dir/sub/big.bin'), 'has_entry'); if (allocated(error)) return
+        call z%extract('nope.txt', to_string=s, stat=ist, errmsg=msg)
+        call check(error, ist, ZIP_ERR_NOT_FOUND, 'extract missing'); if (allocated(error)) return
+        call check(error, index(msg, 'nope.txt') > 0, 'message names the entry'); if (allocated(error)) return
+        call z%extract(0, to_string=s, stat=ist)
+        call check(error, ist, ZIP_ERR_NOT_FOUND, 'index 0'); if (allocated(error)) return
+        call z%get_entry(6, e, stat=ist)
+        call check(error, ist, ZIP_ERR_NOT_FOUND, 'index past end')
+        call z%close()
+    end subroutine test_not_found
+
+    subroutine test_bad_arguments(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s
+        integer(int8), allocatable :: b(:)
+        integer :: ist
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%extract('hello.txt', stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'no destination'); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s, to_bytes=b, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'two destinations')
+        call z%close()
+    end subroutine test_bad_arguments
+
+    subroutine test_state_errors(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        character(len=:), allocatable :: s, msg
+        integer :: ist
+        type(zip_error) :: err
+
+        call check(error, z%count(), 0, 'count when closed'); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'extract when closed'); if (allocated(error)) return
+        call z%open(fixture('does-not-exist.zip'), stat=ist, errmsg=msg)
+        call check(error, ist, ZIP_ERR_IO, 'missing file'); if (allocated(error)) return
+        call check(error, .not. z%is_open(), 'not open after failure'); if (allocated(error)) return
+        call z%open(fixture('stored.zip'), mode='w', stat=ist)
+        call check(error, ist, ZIP_ERR_UNSUPPORTED, 'write mode not yet'); if (allocated(error)) return
+
+        call open_ok(z, 'stored.zip', error); if (allocated(error)) return
+        call z%open(fixture('stored.zip'), stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'open twice'); if (allocated(error)) return
+        call check(error, z%is_open(), 'first open survives'); if (allocated(error)) return
+
+        ! Without stat, the error is still available afterwards.
+        call z%extract('nope.txt', to_string=s)
+        err = z%last_error()
+        call check(error, err%code, ZIP_ERR_NOT_FOUND, 'last_error'); if (allocated(error)) return
+        call z%close()
+        call check(error, .not. z%is_open() .and. z%count() == 0, 'closed'); if (allocated(error)) return
+        ! The same object can be reused.
+        call open_ok(z, 'empty.zip', error)
+        call z%close()
+    end subroutine test_state_errors
+
+    subroutine test_empty_archive(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer :: ist
+        call open_ok(z, 'empty.zip', error); if (allocated(error)) return
+        call check(error, z%count(), 0, 'no entries'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test')
+        call z%close()
+    end subroutine test_empty_archive
+
+    subroutine test_utf8(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'utf8.zip', error); if (allocated(error)) return
+        call z%get_entry(1, e)
+        call check(error, e%name == utf8_name() .and. len(e%name) == len(utf8_name()), 'UTF-8 name bytes')
+        if (allocated(error)) return
+        call check(error, e%is_utf8, 'UTF-8 flag'); if (allocated(error)) return
+        call z%extract(utf8_name(), to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. s == utf8_text(), 'extract by UTF-8 name')
+        call z%close()
+    end subroutine test_utf8
+
+    subroutine test_comments(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        call open_ok(z, 'comments.zip', error); if (allocated(error)) return
+        call check(error, z%get_comment(), 'archive comment', 'archive comment'); if (allocated(error)) return
+        call z%get_entry(1, e)
+        call check(error, e%comment, 'entry comment', 'entry comment')
+        call z%close()
+    end subroutine test_comments
+
+    subroutine test_prefixed(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer(int8), allocatable :: b(:)
+        integer :: ist
+        call open_ok(z, 'prefixed.zip', error); if (allocated(error)) return
+        call check(error, z%count(), 5, 'entries'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test'); if (allocated(error)) return
+        call z%extract('dir/sub/big.bin', to_bytes=b, stat=ist)
+        call check(error, ist == ZIP_OK .and. same_bytes(b, big_data()), 'contents')
+        call z%close()
+    end subroutine test_prefixed
+
+    subroutine test_descriptor(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer(int8), allocatable :: b(:)
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'descriptor.zip', error); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s, stat=ist)
+        call check(error, ist == ZIP_OK .and. s == hello_text(), 'hello'); if (allocated(error)) return
+        call z%extract('dir/binary.bin', to_bytes=b, stat=ist)
+        call check(error, ist == ZIP_OK .and. same_bytes(b, binary_data()), 'binary')
+        call z%close()
+    end subroutine test_descriptor
+
+    subroutine test_encrypted(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'encrypted.zip', error); if (allocated(error)) return
+        call z%get_entry(1, e)
+        call check(error, e%is_encrypted, 'encrypted flag'); if (allocated(error)) return
+        call z%extract(1, to_string=s, stat=ist)
+        call check(error, ist, ZIP_ERR_UNSUPPORTED, 'extract encrypted')
+        call z%close()
+    end subroutine test_encrypted
+
+    !> Phase 1: deflated archives can be listed; extraction comes in Phase 2.
+    subroutine test_deflated_listing(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: s
+        integer :: ist
+        call open_ok(z, 'deflated.zip', error); if (allocated(error)) return
+        call check(error, z%count(), 5, 'entries'); if (allocated(error)) return
+        call z%get_entry(5, e)
+        call check(error, e%method == zip_method_deflated .and. e%size == 100000 .and. &
+                          e%compressed_size < e%size, 'big.bin is deflated'); if (allocated(error)) return
+        call z%extract('hello.txt', to_string=s, stat=ist)
+        call check(error, ist, ZIP_ERR_UNSUPPORTED, 'deflate not yet')
+        call z%close()
+    end subroutine test_deflated_listing
+
+    !> Each malformed fixture fails with a specific code, either when opened
+    !> or (if the damage is inside an entry) when its entries are tested.
+    subroutine test_malformed(error)
+        type(error_type), allocatable, intent(out) :: error
+        type :: case_t
+            character(len=40) :: file
+            integer :: open_code    !! expected from open
+            integer :: test_code    !! expected from test() if open succeeds
+        end type case_t
+        type(case_t), parameter :: cases(*) = [ &
+            case_t('not_a_zip.zip',               ZIP_ERR_NOT_ZIP,     0), &
+            case_t('too_short.zip',               ZIP_ERR_NOT_ZIP,     0), &
+            case_t('truncated_eocd.zip',          ZIP_ERR_NOT_ZIP,     0), &
+            case_t('truncated_data.zip',          ZIP_ERR_NOT_ZIP,     0), &
+            case_t('cd_offset_out_of_range.zip',  ZIP_ERR_FORMAT,      0), &
+            case_t('cd_size_too_big.zip',         ZIP_ERR_FORMAT,      0), &
+            case_t('too_many_entries.zip',        ZIP_ERR_FORMAT,      0), &
+            case_t('multi_disk.zip',              ZIP_ERR_UNSUPPORTED, 0), &
+            case_t('cd_name_overflow.zip',        ZIP_ERR_FORMAT,      0), &
+            case_t('lfh_offset_out_of_range.zip', ZIP_ERR_FORMAT,      0), &
+            case_t('bad_local_signature.zip',     ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('local_name_mismatch.zip',     ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('data_overlaps_cd.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('stored_size_mismatch.zip',    ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('bad_crc.zip',                 ZIP_OK, ZIP_ERR_CRC), &
+            case_t('unknown_method.zip',          ZIP_OK, ZIP_ERR_UNSUPPORTED) ]
+        type(zip_archive) :: z
+        type(case_t) :: c
+        character(len=:), allocatable :: msg, f
+        integer :: i, ist
+
+        do i = 1, size(cases)
+            c = cases(i)
+            f = trim(c%file)
+            call z%open(fixture('bad/'//f), stat=ist, errmsg=msg)
+            call check(error, ist, c%open_code, f//': open ('//zip_error_name(ist)//')')
+            if (allocated(error)) return
+            if (ist /= ZIP_OK) then
+                call check(error, allocated(msg), f//': errmsg set'); if (allocated(error)) return
+                call check(error, .not. z%is_open(), f//': closed after failed open'); if (allocated(error)) return
+                cycle
+            end if
+            call z%test(stat=ist, errmsg=msg)
+            call check(error, ist, c%test_code, f//': test ('//zip_error_name(ist)//')')
+            call z%close()
+            if (allocated(error)) return
+        end do
+    end subroutine test_malformed
+
+    !> A failed extraction to a file must not leave a partial file behind.
+    subroutine test_no_partial_output(error)
+        type(error_type), allocatable, intent(out) :: error
+        type(zip_archive) :: z
+        integer :: ist
+        call zip_make_dir('test/tmp', ist)
+        call z%open(fixture('bad/bad_crc.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'open'); if (allocated(error)) return
+        call z%extract('hello.txt', to_file=scratch('bad_crc.txt'), stat=ist)
+        call check(error, ist, ZIP_ERR_CRC, 'CRC error'); if (allocated(error)) return
+        call check(error, .not. zip_file_exists(scratch('bad_crc.txt')), 'no partial file')
+        call z%close()
+    end subroutine test_no_partial_output
+
+end module test_read

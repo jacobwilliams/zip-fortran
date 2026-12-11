@@ -3,13 +3,22 @@ program tester
     use, intrinsic :: iso_fortran_env, only: error_unit
     use testdrive, only: run_testsuite, new_testsuite, testsuite_type
     use test_os, only: collect_os_tests
+    use test_bytes, only: collect_bytes_tests
+    use test_crc32, only: collect_crc32_tests
+    use test_read, only: collect_read_tests
+    use test_fuzz, only: collect_fuzz_tests
     implicit none
 
     type(testsuite_type), allocatable :: testsuites(:)
     integer :: i, stat
 
     stat = 0
-    testsuites = [ new_testsuite('os', collect_os_tests) ]
+    testsuites = [ &
+        new_testsuite('os', collect_os_tests), &
+        new_testsuite('bytes', collect_bytes_tests), &
+        new_testsuite('crc32', collect_crc32_tests), &
+        new_testsuite('read', collect_read_tests), &
+        new_testsuite('fuzz', collect_fuzz_tests) ]
 
     do i = 1, size(testsuites)
         write(error_unit, '(a)') '# Testing: '//testsuites(i)%name

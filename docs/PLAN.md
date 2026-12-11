@@ -28,7 +28,8 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phase 0 is done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Phases 0 and 1 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- Archives with stored entries can be opened, listed, tested and extracted to a file, string or byte array. Deflated entries can be listed; extracting them comes in Phase 2.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
@@ -77,6 +78,7 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 ### 4. Error handling
 - Every public routine takes optional `stat` and `errmsg` arguments, following the convention of Fortran intrinsics.
 - A `zip_error` type carries an error code and a message.
+- The most recent error is also kept in the archive object (`z%last_error()`), so a caller who leaves out `stat` can still find out what went wrong.
 - The library never calls `stop` or `error stop`.
 
 ### 5. Streaming
@@ -99,15 +101,15 @@ We write the local header, stream the compressed data, then seek back and fill i
 | Module (`src/`) | Responsibility |
 |---|---|
 | `zip_kinds` | Integer kinds, format constants and record signatures |
-| `zip_error` | Error codes, `zip_error` type, message helpers |
-| `zip_bytes` | Little-endian get/put, buffered stream reader and writer |
+| `zip_errors` | Error codes, `zip_error` type, message helpers |
+| `zip_bytes` | Little-endian get/put, byte/string conversion, positioned file reads (`read_at`) |
 | `zip_crc32` | Table-driven CRC-32 using slicing-by-8 |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_deflate` | LZ77 with hash chains, fixed and dynamic Huffman, levels 0–9 |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
 | `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
-| `zip_archive` | The `zip_archive` and `zip_entry` types: the main API |
+| `zip_archives` | The `zip_archive` and `zip_entry` types: the main API |
 | `zip_fortran` | Public module that re-exports the user-facing API |
 
 **Command-line tool:** `app/zipf.f90`, with the commands `zipf l|t|x|a|d|r file.zip [args]`
@@ -132,7 +134,7 @@ call z%open('data.zip', mode='r', stat=ist, errmsg=msg)
 do i = 1, z%count()
    call z%get_entry(i, e)  ! e%name, e%size, e%csize, e%crc, e%method, e%mtime, e%is_dir, e%comment
 end do
-if (z%contains('dir/a.txt')) ...
+if (z%has_entry('dir/a.txt')) ...       ! or: i = z%find('dir/a.txt'), 0 if absent
 
 ! extract: the entry stays in the archive by default
 call z%extract('dir/a.txt', to_file='out/a.txt', stat=ist)
@@ -185,7 +187,7 @@ Options (in a `zip_options` type or as arguments):
 
 ### Tooling
 - **Test framework:** [test-drive](https://github.com/fortran-lang/test-drive), as an fpm `[dev-dependencies]` entry only, so library users don't get it.
-- **Python:** a pixi `test` feature adds Python, whose standard `zipfile` module generates fixtures and checks interoperability.
+- **Python:** the pixi `py` environment adds Python, whose standard `zipfile` module generates fixtures and checks interoperability. The generator is `test/fixtures/make_fixtures.py`. Its output is committed, so `pixi run test` doesn't need Python.
 - **Debug flags:** `-fcheck=all -Wall -Wextra -std=f2018 -g -fbacktrace`.
 
 ### pixi tasks
@@ -195,7 +197,7 @@ Options (in a `zip_options` type or as arguments):
 | `build` | `fpm build` |
 | `test` | `fpm test` with debug flags |
 | `test-release` | `fpm test --profile release` |
-| `fixtures` | Regenerate the fixture archives with Python |
+| `fixtures` | Regenerate the fixture archives with Python (`pixi run -e py fixtures`) |
 | `interop` | Fortran writes and Python verifies; Python writes and Fortran verifies |
 | `bench` | Throughput against `zip`/`unzip` and Python `zipfile` |
 
@@ -223,7 +225,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, windows-latest) using
 | # | Scope | Exit criteria |
 |---|---|---|
 | **0** ✅ | Setup: fix the build, compiler flags, pixi tasks, `.gitignore`, BSD-3-Clause `LICENSE`, test-drive, CI; first part of `zip_os` (the C bindings), so Windows CI proves they link | `pixi run test` passes on Linux, macOS and Windows CI |
-| **1** | `zip_kinds`, `zip_error`, `zip_bytes`, `zip_crc32`, `zip_format`; read-only access to **stored** entries; listing | Lists and extracts stored archives made by Python |
+| **1** ✅ | `zip_kinds`, `zip_errors`, `zip_bytes`, `zip_crc32`, `zip_format`, `zip_archives`; read-only access to **stored** entries; listing; malformed-archive and fuzz tests | Lists and extracts stored archives made by Python |
 | **2** | `zip_inflate`; extract to file, string or bytes; `test()`; `zip_path`/`zip_os`; safety limits | Reads every fixture; malformed-archive suite and fuzzing never crash |
 | **3** | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
 | **4** | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
@@ -257,3 +259,13 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 - [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951): DEFLATE compressed data format
 - Mark Adler's `puff.c`: a small, readable reference inflate implementation
 - Python `zipfile`: the interoperability reference
+
+## Implementation notes
+
+Lessons from implementation that aren't obvious from the code:
+
+- **`newunit=` returns negative unit numbers.** Never use the unit's sign to mean "open". Track it with a separate logical.
+- **A module can't share a name with a type it defines.** The modules are plural (`zip_errors`, `zip_archives`) and the types singular (`zip_error`, `zip_archive`).
+- **`-128_int8` doesn't compile.** It is a minus sign applied to `128_int8`, which overflows. Write `-127_int8 - 1_int8`.
+- **Validate before allocating.** Sizes in headers are untrusted. An entry is fully checked (`prepare_entry`) before memory is allocated from its declared size or an output file is created.
+- **The CRC-32 tables are compile-time constants.** They are built with elemental intrinsics in `parameter` definitions, so there is no lazy initialization and the module is thread-safe. Measured speed is about 3 GiB/s at `-O3`, against a target of 1 GB/s.
