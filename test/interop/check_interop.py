@@ -11,6 +11,9 @@ Run from the repository root with:  pixi run -e py interop
    every entry has the expected contents, name, type and method.
 4. Compares the compressed size of each level with zlib at the same level:
    the total must be within 10 percent.
+5. Writes archives with Python (entry comments, an extra field, CP437
+   names, data descriptors, ZIP64), has zip-fortran modify them in place
+   (remove, rename, extract and remove, add) and checks the result.
 
 With ZIP_LARGE_TESTS=1 it also writes and checks large.zip: entries over
 4 GiB, stored and deflated, and an entry at an offset past 4 GiB (about
@@ -19,6 +22,7 @@ With ZIP_LARGE_TESTS=1 it also writes and checks large.zip: entries over
 Exits with status 1 if any check fails.
 """
 
+import io
 import os
 import pathlib
 import random
@@ -152,6 +156,91 @@ def check_many():
         fail(f"{path}: no ZIP64 end record")
 
 
+class Unseekable(io.RawIOBase):
+    """Write-only stream without seek: makes zipfile write data descriptors."""
+
+    def __init__(self):
+        self.data = bytearray()
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        self.data += b
+        return len(b)
+
+
+MODIFY_BASE = [  # (name, data, comment)
+    ("keep1.txt", b"first kept\n" * 50, b"comment one"),
+    ("remove_me.txt", b"to be removed\n", b""),
+    ("rename_me.txt", b"to be renamed\n" * 100, b"renamed comment"),
+    ("extract_me.txt", b"extract me\n", b""),
+    ("keep2.bin", bytes(range(256)) * 40, b""),
+    ("caf\u00e9.txt", b"utf-8 name\n", b"caf\u00e9 comment"),
+]
+EXTRA = b"UT\x05\x00\x01\x00\x00\x00\x60"   # extended timestamp (0x5455)
+
+
+def make_modify_bases():
+    """Python-written archives for --modify, one per flavour."""
+    bases = {}
+    for flavour in ("plain", "descriptor", "zip64"):
+        stream = Unseekable() if flavour == "descriptor" else io.BytesIO()
+        saved = zipfile.ZIP64_LIMIT
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, data, comment in MODIFY_BASE:
+                zi = zipfile.ZipInfo(name, (2024, 5, 6, 7, 8, 10))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.comment = comment
+                zi.extra = EXTRA
+                with zf.open(zi, "w", force_zip64=(flavour == "zip64")) as f:
+                    f.write(data)
+            zf.comment = b"python base, " + flavour.encode()
+            if flavour == "zip64":
+                zipfile.ZIP64_LIMIT = 0
+        zipfile.ZIP64_LIMIT = saved
+        data = stream.data if flavour == "descriptor" else stream.getvalue()
+        path = OUT / f"modify_{flavour}.zip"
+        path.write_bytes(bytes(data))
+        bases[flavour] = path
+    return bases
+
+
+def check_modified(path, flavour):
+    expected = ["keep1.txt", "renamed/done.txt", "keep2.bin", "caf\u00e9.txt", "added.txt", "added_dir/"]
+    contents = {name: data for name, data, _ in MODIFY_BASE}
+    contents["renamed/done.txt"] = contents["rename_me.txt"]
+    contents["added.txt"] = b"extracted: extract me\n"
+    comments = {name: c for name, _, c in MODIFY_BASE}
+    comments["renamed/done.txt"] = comments["rename_me.txt"]
+    with zipfile.ZipFile(path) as zf:
+        if zf.namelist() != expected:
+            fail(f"{path}: names {zf.namelist()}")
+            return
+        bad = zf.testzip()
+        if bad is not None:
+            fail(f"{path}: bad CRC or data in {bad}")
+        if zf.comment != b"python base, " + flavour.encode():
+            fail(f"{path}: archive comment {zf.comment!r}")
+        for name in expected[:-1]:
+            if zf.read(name) != contents[name]:
+                fail(f"{path}: contents of {name}")
+        for name in expected[:4]:
+            info = zf.getinfo(name)
+            if info.comment != comments[name]:
+                fail(f"{path}: comment of {name}: {info.comment!r}")
+            if EXTRA not in info.extra:
+                fail(f"{path}: extra field of {name} lost: {info.extra!r}")
+            if info.date_time != (2024, 5, 6, 7, 8, 10):
+                fail(f"{path}: date of {name}")
+        if not zf.getinfo("added_dir/").is_dir():
+            fail(f"{path}: added_dir/ is not a directory")
+    if shutil.which("unzip"):
+        r = subprocess.run(["unzip", "-tqq", str(path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
+
+
 def check_large(fpm):
     subprocess.run([fpm, "run", "--profile", "release", "--example", "interop_write", "--",
                     "--large", OUT.as_posix()], check=True)
@@ -205,6 +294,11 @@ def main():
     check_zip64(files)
     check_many()
     print("zip64.zip (forced ZIP64) and many.zip (70000 entries): checked")
+    for flavour, path in make_modify_bases().items():
+        subprocess.run([fpm, "run", "--profile", "release", "--example", "interop_write", "--",
+                        "--modify", path.as_posix()], check=True)
+        check_modified(path, flavour)
+    print("Python archives modified by zip-fortran (plain, data descriptors, ZIP64): checked")
     if os.environ.get("ZIP_LARGE_TESTS") == "1":
         check_large(fpm)
 

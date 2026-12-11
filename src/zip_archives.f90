@@ -5,7 +5,15 @@
 !> temporary file, which replaces the target only when `close` succeeds;
 !> each entry's local header is written after its data, with the CRC and
 !> sizes filled in (no data descriptors). Entries that deflate does not
-!> shrink are stored. Modifying existing archives arrives in a later phase.
+!> shrink are stored.
+!>
+!> Modifying: mode 'a' opens an existing archive for reading and editing.
+!> Entries can be added, removed, renamed, or extracted and removed. Edits
+!> take effect in memory at once (indices shift after a removal); added
+!> data goes to a staging file. `commit` or `close` then writes a complete
+!> new archive (kept entries are copied byte for byte, not recompressed)
+!> and only then replaces the original, so a failure at any point leaves
+!> the original archive as it was.
 !>
 !> Every public procedure takes optional `stat` and `errmsg` arguments. The
 !> most recent error is also kept in the archive (see `last_error`), so a
@@ -27,7 +35,7 @@
 module zip_archives
     use zip_kinds
     use zip_errors
-    use zip_bytes, only: bytes_to_string, string_to_bytes
+    use zip_bytes, only: bytes_to_string, string_to_bytes, read_at
     use zip_crc32, only: crc32_update
     use zip_stream, only: byte_source, byte_sink, file_source, memory_source, memory_sink
     use zip_deflate, only: deflate
@@ -37,7 +45,7 @@ module zip_archives
                           local_header_bytes, central_header_bytes, eocd_bytes, zip64_end_bytes, &
                           zip64_local_extra_size, zip64_version
     use zip_path, only: safe_entry_path, join_path, parent_dir
-    use zip_os, only: zip_make_dirs, zip_replace_file, zip_rename_file, zip_delete_file
+    use zip_os, only: zip_make_dirs, zip_replace_file, zip_rename_file, zip_delete_file, zip_file_exists
     implicit none
     private
 
@@ -67,7 +75,10 @@ module zip_archives
         type(central_record), allocatable :: records(:)    !! records(1:n_records) are in use
         integer :: n_records = 0
         character(len=:), allocatable :: comment
-        character(len=:), allocatable :: tmp_name           !! mode 'w': file being written
+        character(len=:), allocatable :: tmp_name           !! mode 'w': file being written; 'a': staging file
+        integer :: out_unit = 0                              !! unit entries are written to ('w': same as unit)
+        logical :: staging = .false.                         !! mode 'a': staging file is open
+        logical :: dirty = .false.                           !! mode 'a': there are edits to commit
         integer(int64) :: write_pos = 0                      !! mode 'w': where the next entry goes
         integer(int64) :: high_water = 0                     !! mode 'w': furthest byte ever written
         logical :: force_zip64 = .false.                     !! mode 'w': ZIP64 records even when not needed
@@ -95,6 +106,9 @@ module zip_archives
         procedure :: add_bytes => za_add_bytes
         procedure :: add_dir => za_add_dir
         procedure :: set_comment => za_set_comment
+        procedure :: remove => za_remove
+        procedure :: rename => za_rename
+        procedure :: commit => za_commit
         procedure :: last_error => za_last_error
     end type zip_archive
 
@@ -147,8 +161,10 @@ contains
     ! open / close
     ! ------------------------------------------------------------------------
 
-    !> Open an archive: 'r' to read an existing one, 'w' to create a new one.
-    !> In mode 'w' nothing appears at `filename` until `close` succeeds.
+    !> Open an archive: 'r' to read an existing one, 'w' to create a new one,
+    !> 'a' to modify an existing one (or create it if there is no such file).
+    !> In modes 'w' and 'a' the file at `filename` changes only when `close`
+    !> (or `commit`) succeeds.
     !>
     !> ZIP64 records are read whenever present, and written whenever needed:
     !> for entries or offsets of 4 GiB or more, and for 65535 entries or more.
@@ -157,8 +173,8 @@ contains
     subroutine za_open(self, filename, mode, force_zip64, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! the archive object; must not already be open
         character(len=*), intent(in) :: filename  !! path of the ZIP file
-        character(len=*), intent(in), optional :: mode  !! 'r' to read (default) or 'w' to create (replacing any existing file)
-        logical, intent(in), optional :: force_zip64  !! mode 'w': always write ZIP64 records (default .false.)
+        character(len=*), intent(in), optional :: mode  !! 'r' read (default), 'w' create (replacing any file), 'a' modify
+        logical, intent(in), optional :: force_zip64  !! modes 'w', 'a': always write ZIP64 records (default .false.)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
@@ -172,11 +188,11 @@ contains
         if (present(mode)) m = mode
         if (self%opened) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'archive is already open: '//self%filename)
-        else if (m == 'w') then
+        else if (m == 'w' .or. (m == 'a' .and. .not. zip_file_exists(filename))) then
             call open_for_writing(self, filename)
             if (present(force_zip64)) self%force_zip64 = force_zip64
-        else if (m /= 'r') then
-            call self%err%set(ZIP_ERR_ARGUMENT, 'mode must be ''r'' or ''w''')
+        else if (m /= 'r' .and. m /= 'a') then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'mode must be ''r'', ''w'' or ''a''')
         else
             open(newunit=self%unit, file=filename, status='old', action='read', &
                  access='stream', form='unformatted', iostat=ios, iomsg=iomsg)
@@ -194,6 +210,7 @@ contains
                 if (self%err%ok()) call check_overlaps(self)
                 if (self%err%ok()) then
                     self%comment = eocd%comment
+                    if (present(force_zip64)) self%force_zip64 = force_zip64
                     call build_index(self)
                 else
                     call close_quietly(self)
@@ -206,11 +223,13 @@ contains
     !> Close the archive and release its memory.
     !>
     !> In mode 'w' this writes the central directory and moves the finished
-    !> archive into place; with `discard=.true.` the new archive is thrown
-    !> away instead and any existing file is left as it was.
+    !> archive into place; in mode 'a' it commits any edits (see `commit`).
+    !> With `discard=.true.` the new archive or the edits are thrown away
+    !> instead and any existing file is left as it was. After a failure the
+    !> archive is closed and the file on disk is as it was before.
     subroutine za_close(self, discard, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! the archive to close (closing a closed archive is fine)
-        logical, intent(in), optional :: discard  !! mode 'w': abandon the new archive (default .false.)
+        logical, intent(in), optional :: discard  !! modes 'w', 'a': abandon the changes (default .false.)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         logical :: drop
@@ -225,6 +244,8 @@ contains
             else
                 call finish_writing(self)
             end if
+        else if (self%opened .and. self%mode == 'a' .and. self%dirty .and. .not. drop) then
+            call rewrite_archive(self)
         end if
         call close_quietly(self)
         call zip_error_report(self%err, stat, errmsg)
@@ -234,8 +255,12 @@ contains
     subroutine close_quietly(self)
         class(zip_archive), intent(inout) :: self  !! the archive to reset
         integer :: ios
+        if (self%staging) close(self%out_unit, status='delete', iostat=ios)
         if (self%opened) close(self%unit, iostat=ios)
         self%opened = .false.
+        self%staging = .false.
+        self%dirty = .false.
+        self%out_unit = 0
         self%unit = 0
         self%mode = ' '
         self%file_size = 0
@@ -353,13 +378,14 @@ contains
 
     !> Extract the entry called `name` to exactly one destination: a file, a
     !> directory (keeping the entry's path), a string or a byte array.
-    subroutine za_extract_name(self, name, to_file, to_dir, to_string, to_bytes, stat, errmsg)
+    subroutine za_extract_name(self, name, to_file, to_dir, to_string, to_bytes, remove, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an open archive
         character(len=*), intent(in) :: name  !! exact name of the entry to extract
         character(len=*), intent(in), optional :: to_file  !! write the data to this file (replaced if it exists)
         character(len=*), intent(in), optional :: to_dir  !! write under this directory, at the entry's own path
         character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
         integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
+        logical, intent(in), optional :: remove  !! mode 'a': also remove the entry, if extraction succeeds
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         integer :: i
@@ -372,23 +398,24 @@ contains
             i = self%find(name)
             if (i == 0) call self%err%set(ZIP_ERR_NOT_FOUND, '"'//name//'"')
         end if
-        if (self%err%ok()) call extract_one(self, i, to_file, to_dir, to_string, to_bytes)
+        if (self%err%ok()) call extract_and_remove(self, i, to_file, to_dir, to_string, to_bytes, remove)
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_extract_name
 
     !> Extract entry number `index` (1-based); same destinations as by name.
-    subroutine za_extract_index(self, index, to_file, to_dir, to_string, to_bytes, stat, errmsg)
+    subroutine za_extract_index(self, index, to_file, to_dir, to_string, to_bytes, remove, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an open archive
         integer, intent(in) :: index  !! 1-based number of the entry to extract
         character(len=*), intent(in), optional :: to_file  !! write the data to this file (replaced if it exists)
         character(len=*), intent(in), optional :: to_dir  !! write under this directory, at the entry's own path
         character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
         integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
+        logical, intent(in), optional :: remove  !! mode 'a': also remove the entry, if extraction succeeds
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
 
         call self%err%clear()
-        if (check_index(self, index)) call extract_one(self, index, to_file, to_dir, to_string, to_bytes)
+        if (check_index(self, index)) call extract_and_remove(self, index, to_file, to_dir, to_string, to_bytes, remove)
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_extract_index
 
@@ -396,17 +423,31 @@ contains
     !>
     !> All entry names and the total size are checked before anything is
     !> written, so an archive containing an unsafe name writes nothing.
-    !> Extraction stops at the first entry that fails.
-    subroutine za_extract_all(self, dir, stat, errmsg)
+    !> Extraction stops at the first entry that fails. With `remove=.true.`
+    !> (mode 'a') the entries extracted before that are removed; the one that
+    !> failed and those after it stay in the archive.
+    subroutine za_extract_all(self, dir, remove, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an open archive
         character(len=*), intent(in) :: dir  !! destination directory (created if missing)
+        logical, intent(in), optional :: remove  !! mode 'a': remove each entry once extracted (empties the archive)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
         character(len=:), allocatable :: rel
+        type(zip_error) :: failure
+        logical, allocatable :: done(:)
+        logical :: rm
         integer(int64) :: total
         integer :: i
 
         call self%err%clear()
+        rm = .false.
+        if (present(remove)) rm = remove
+        if (rm) then
+            if (.not. modifiable(self)) then
+                call zip_error_report(self%err, stat, errmsg)
+                return
+            end if
+        end if
         if (.not. readable(self)) then
             continue
         else
@@ -420,10 +461,17 @@ contains
                     exit
                 end if
             end do
+            allocate(done(self%n_records), source=.false.)
             do i = 1, self%n_records
                 if (.not. self%err%ok()) exit
                 call extract_one(self, i, to_dir=dir)
+                done(i) = self%err%ok()
             end do
+            if (rm) then
+                failure = self%err
+                call remove_records(self, done)
+                self%err = failure
+            end if
         end if
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_extract_all
@@ -453,6 +501,30 @@ contains
         end if
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_test
+
+    !> Extract entry i, then remove it if asked to and extraction succeeded.
+    subroutine extract_and_remove(self, i, to_file, to_dir, to_string, to_bytes, remove)
+        class(zip_archive), intent(inout) :: self  !! an open archive; its error is set on failure
+        integer, intent(in) :: i  !! valid 1-based entry number
+        character(len=*), intent(in), optional :: to_file  !! write the data to this file
+        character(len=*), intent(in), optional :: to_dir  !! write under this directory
+        character(len=:), allocatable, intent(out), optional :: to_string  !! receive the data as a string
+        integer(int8), allocatable, intent(out), optional :: to_bytes(:)  !! receive the data as bytes
+        logical, intent(in), optional :: remove  !! remove the entry afterwards (mode 'a')
+        logical, allocatable :: drop(:)
+        logical :: rm
+        rm = .false.
+        if (present(remove)) rm = remove
+        if (rm) then
+            if (.not. modifiable(self)) return
+        end if
+        call extract_one(self, i, to_file, to_dir, to_string, to_bytes)
+        if (rm .and. self%err%ok()) then
+            allocate(drop(self%n_records), source=.false.)
+            drop(i) = .true.
+            call remove_records(self, drop)
+        end if
+    end subroutine extract_and_remove
 
     !> Extract entry i to the one destination given; sets the archive's error on failure.
     subroutine extract_one(self, i, to_file, to_dir, to_string, to_bytes)
@@ -582,9 +654,28 @@ contains
                 call self%err%set(ZIP_ERR_LIMIT, '"'//r%name//'" is larger than the limit set with set_limits')
                 return
             end if
-            call read_local_header(self%unit, self%file_size, self%cd_start, r, data_offset, self%err)
+            call locate_data(self, i, data_offset)
         end associate
     end subroutine prepare_entry
+
+    !> Offset of entry i's data: checked once against its local header, then
+    !> remembered (renaming changes the name the local header is checked with).
+    subroutine locate_data(self, i, data_offset)
+        class(zip_archive), intent(inout) :: self  !! an open archive; its error is set on failure
+        integer, intent(in) :: i  !! valid 1-based entry number
+        integer(int64), intent(out) :: data_offset  !! 0-based offset in the entry's file (-1 on failure)
+        associate (r => self%records(i))
+            if (r%data_offset < 0) then
+                if (r%staged) then
+                    call read_local_header(self%out_unit, self%write_pos, self%write_pos, r, data_offset, self%err)
+                else
+                    call read_local_header(self%unit, self%file_size, self%cd_start, r, data_offset, self%err)
+                end if
+                if (self%err%ok()) r%data_offset = data_offset
+            end if
+            data_offset = r%data_offset
+        end associate
+    end subroutine locate_data
 
     !> Decompress entry i's data (prepared by prepare_entry) into `sink`, then
     !> check its size and CRC.
@@ -599,7 +690,11 @@ contains
         integer :: n
 
         associate (r => self%records(i))
-            src = file_source(unit=self%unit, file_size=self%file_size, offset=data_offset, remaining=r%csize)
+            if (r%staged) then
+                src = file_source(unit=self%out_unit, file_size=self%write_pos, offset=data_offset, remaining=r%csize)
+            else
+                src = file_source(unit=self%unit, file_size=self%file_size, offset=data_offset, remaining=r%csize)
+            end if
             sink%expected = r%usize
             sink%total = 0
             sink%crc = 0
@@ -669,6 +764,7 @@ contains
             return
         end if
         self%opened = .true.
+        self%out_unit = self%unit
         self%filename = filename
         self%mode = 'w'
         self%comment = ''
@@ -763,6 +859,7 @@ contains
         call self%err%clear()
         if (writable(self)) then
             call entry_name(self, name, .true., full)
+            if (self%err%ok()) call open_staging(self)
             if (self%err%ok()) then
                 call new_record(self, full, mtime, rec)
                 rec%version_needed = 20
@@ -791,6 +888,7 @@ contains
                 call self%err%set(ZIP_ERR_ARGUMENT, 'archive comment is longer than 65535 bytes')
             else
                 self%comment = comment
+                self%dirty = .true.
             end if
         end if
         call zip_error_report(self%err, stat, errmsg)
@@ -840,11 +938,13 @@ contains
             return
         end if
 
+        call open_staging(self)
+        if (.not. self%err%ok()) return
         call new_record(self, name, mtime, rec)
         local64 = self%force_zip64 .or. known_size >= zip64_threshold
         data_start = rec%local_offset + local_header_size + len(rec%raw_name)
         if (local64) data_start = data_start + zip64_local_extra_size()
-        sink = archive_sink(unit=self%unit, pos=data_start)
+        sink = archive_sink(unit=self%out_unit, pos=data_start)
 
         if (lev > 0) then
             rec%method = zip_method_deflated
@@ -898,6 +998,7 @@ contains
         rec%name = name
         rec%raw_name = name
         rec%comment = ''
+        rec%raw_comment = ''
         rec%version_made_by = version_made_by
         rec%flags = 0
         do i = 1, len(name)
@@ -924,6 +1025,10 @@ contains
         end if
         self%n_records = self%n_records + 1
         self%records(self%n_records) = rec
+        if (self%mode == 'a') then
+            self%records(self%n_records)%staged = .true.
+            self%dirty = .true.
+        end if
         call index_insert(self, self%n_records)
         self%write_pos = end_pos
         self%high_water = max(self%high_water, end_pos)
@@ -932,11 +1037,13 @@ contains
     !> Check and normalize a name for a new entry: '\' becomes '/', '.' and
     !> empty components are dropped, directories end with '/'. Unsafe names,
     !> duplicates and too many entries are errors.
-    subroutine entry_name(self, name, is_dir, full)
-        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
+    subroutine entry_name(self, name, is_dir, full, ignore)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w' or 'a'; its error is set on failure
         character(len=*), intent(in) :: name  !! name given by the caller
         logical, intent(in) :: is_dir  !! the entry is a directory
         character(len=:), allocatable, intent(out) :: full  !! the normalized name
+        integer, intent(in), optional :: ignore  !! entry that may already have this name (when renaming it)
+        integer :: same
         character(len=:), allocatable :: rel
         call safe_entry_path(name, rel, self%err)
         if (.not. self%err%ok()) return
@@ -955,7 +1062,10 @@ contains
         if (len(full) > max_u16) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'entry name is longer than 65535 bytes')
         else if (self%find(full) /= 0) then
-            call self%err%set(ZIP_ERR_ARGUMENT, 'the archive already has an entry "'//full//'"')
+            same = -1
+            if (present(ignore)) same = ignore
+            if (self%find(full) /= same) &
+                call self%err%set(ZIP_ERR_ARGUMENT, 'the archive already has an entry "'//full//'"')
         else if (self%n_records >= 1073741823) then
             call self%err%set(ZIP_ERR_LIMIT, 'too many entries')
         end if
@@ -983,22 +1093,12 @@ contains
     subroutine finish_writing(self)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
         type(memory_sink) :: cd
-        integer(int64) :: cd_offset, cd_size, end_pos, n
-        integer :: i, ios
+        integer(int64) :: cd_offset, end_pos
+        integer :: ios
         character(len=256) :: iomsg
 
         cd_offset = self%write_pos
-        n = self%n_records
-        do i = 1, self%n_records
-            call cd%put(central_header_bytes(self%records(i), self%force_zip64), self%err)
-            if (.not. self%err%ok()) exit
-        end do
-        cd_size = cd%n
-        if (self%err%ok()) then
-            if (self%force_zip64 .or. n >= max_u16 .or. cd_size >= max_u32 .or. cd_offset >= max_u32) &
-                call cd%put(zip64_end_bytes(n, cd_size, cd_offset), self%err)
-        end if
-        if (self%err%ok()) call cd%put(eocd_bytes(n, cd_size, cd_offset, self%comment), self%err)
+        call archive_end(self, self%records(1:self%n_records), cd_offset, cd)
         if (self%err%ok() .and. cd%n > 0) call write_at(self, cd_offset, cd%data(1:cd%n))
         end_pos = cd_offset + cd%n
         if (self%err%ok()) then
@@ -1021,6 +1121,26 @@ contains
             call zip_delete_file(self%tmp_name, ios)
         end if
     end subroutine finish_writing
+
+    !> Central directory for `recs`, then the ZIP64 end record and locator
+    !> if needed, then the end record: everything after the entries.
+    subroutine archive_end(self, recs, cd_offset, cd)
+        class(zip_archive), intent(inout) :: self  !! the archive (comment, ZIP64 option); error set on failure
+        type(central_record), intent(in) :: recs(:)  !! the entries, in order
+        integer(int64), intent(in) :: cd_offset  !! where the central directory will start
+        type(memory_sink), intent(out) :: cd  !! receives the bytes
+        integer(int64) :: cd_size, n
+        integer :: i
+        n = size(recs)
+        do i = 1, size(recs)
+            call cd%put(central_header_bytes(recs(i), self%force_zip64), self%err)
+            if (.not. self%err%ok()) return
+        end do
+        cd_size = cd%n
+        if (self%force_zip64 .or. n >= max_u16 .or. cd_size >= max_u32 .or. cd_offset >= max_u32) &
+            call cd%put(zip64_end_bytes(n, cd_size, cd_offset), self%err)
+        if (self%err%ok()) call cd%put(eocd_bytes(n, cd_size, cd_offset, self%comment), self%err)
+    end subroutine archive_end
 
     !> Replace the (closed) temporary file with its first `n` bytes.
     subroutine truncate_copy(self, n)
@@ -1073,7 +1193,7 @@ contains
         integer(int8), intent(in) :: bytes(:)  !! data to write
         integer :: ios
         character(len=256) :: iomsg
-        write(self%unit, pos=pos + 1, iostat=ios, iomsg=iomsg) bytes
+        write(self%out_unit, pos=pos + 1, iostat=ios, iomsg=iomsg) bytes
         if (ios /= 0) call self%err%set(ZIP_ERR_IO, 'cannot write "'//self%tmp_name//'": '//trim(iomsg))
     end subroutine write_at
 
@@ -1083,8 +1203,8 @@ contains
         writable = .false.
         if (.not. self%opened) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open')
-        else if (self%mode /= 'w') then
-            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open for writing (mode ''w'')')
+        else if (self%mode /= 'w' .and. self%mode /= 'a') then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open for writing (mode ''w'' or ''a'')')
         else
             writable = .true.
         end if
@@ -1150,6 +1270,267 @@ contains
     end subroutine archive_sink_put
 
     ! ------------------------------------------------------------------------
+    ! modifying (mode 'a')
+    ! ------------------------------------------------------------------------
+
+    !> Remove the entry called `name`. Later entries move down one index.
+    subroutine za_remove(self, name, stat, errmsg)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'a'
+        character(len=*), intent(in) :: name  !! exact name of the entry to remove
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
+        logical, allocatable :: drop(:)
+        integer :: i
+        call self%err%clear()
+        if (modifiable(self)) then
+            i = self%find(name)
+            if (i == 0) then
+                call self%err%set(ZIP_ERR_NOT_FOUND, '"'//name//'"')
+            else
+                allocate(drop(self%n_records), source=.false.)
+                drop(i) = .true.
+                call remove_records(self, drop)
+            end if
+        end if
+        call zip_error_report(self%err, stat, errmsg)
+    end subroutine za_remove
+
+    !> Give the entry called `old` the name `new` (normalized and checked like
+    !> a name for a new entry). A directory entry keeps its trailing '/';
+    !> entries inside it are not renamed.
+    subroutine za_rename(self, old, new, stat, errmsg)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'a'
+        character(len=*), intent(in) :: old  !! exact current name
+        character(len=*), intent(in) :: new  !! new name
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
+        character(len=:), allocatable :: full
+        integer(int64) :: data_offset
+        integer :: i, k
+        call self%err%clear()
+        if (modifiable(self)) then
+            i = self%find(old)
+            if (i == 0) then
+                call self%err%set(ZIP_ERR_NOT_FOUND, '"'//old//'"')
+            else
+                call entry_name(self, new, is_dir_name(old), full, ignore=i)
+                ! The local header is checked against the old name, once.
+                if (self%err%ok()) call locate_data(self, i, data_offset)
+                if (.not. self%err%ok()) then
+                    continue
+                else if (.not. same_name(full, old)) then
+                    associate (r => self%records(i))
+                        r%name = full
+                        r%raw_name = full
+                        do k = 1, len(full)
+                            if (iachar(full(k:k)) > 127 .and. .not. btest(r%flags, flag_utf8)) then
+                                ! Now UTF-8: the comment must be stored as UTF-8 too.
+                                r%flags = ibset(r%flags, flag_utf8)
+                                r%raw_comment = r%comment
+                                exit
+                            end if
+                        end do
+                    end associate
+                    deallocate(self%hash_slots)
+                    call build_index(self)
+                    self%dirty = .true.
+                end if
+            end if
+        end if
+        call zip_error_report(self%err, stat, errmsg)
+    end subroutine za_rename
+
+    !> Write all changes to the file now and keep the archive open, in mode
+    !> 'a'. In mode 'a', on failure the file is as it was and the edits are
+    !> still pending; in mode 'w' a failure closes the archive, as `close` does.
+    subroutine za_commit(self, stat, errmsg)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'a' or 'w'
+        integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
+        character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
+        character(len=:), allocatable :: filename
+        integer(int64) :: max_entry, max_total
+        logical :: force
+        call self%err%clear()
+        if (.not. self%opened) then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open')
+        else if (self%mode == 'r') then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is open read-only (mode ''r'')')
+        else if (self%mode == 'w' .or. self%dirty) then
+            filename = self%filename
+            force = self%force_zip64
+            max_entry = self%max_entry_size
+            max_total = self%max_total_size
+            if (self%mode == 'w') then
+                call finish_writing(self)
+            else
+                call rewrite_archive(self)
+            end if
+            if (self%err%ok()) then
+                ! Start again from the file just written.
+                call close_quietly(self)
+                call self%open(filename, mode='a', force_zip64=force)
+                self%max_entry_size = max_entry
+                self%max_total_size = max_total
+            else if (self%mode == 'w' .or. .not. self%opened) then
+                call close_quietly(self)
+            end if
+        end if
+        call zip_error_report(self%err, stat, errmsg)
+    end subroutine za_commit
+
+    !> True if the archive is open in mode 'a'; otherwise sets the error.
+    logical function modifiable(self)
+        class(zip_archive), intent(inout) :: self  !! the archive; its error is set if it cannot be modified
+        modifiable = .false.
+        if (.not. self%opened) then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open')
+        else if (self%mode /= 'a') then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'removing and renaming entries needs mode ''a''')
+        else
+            modifiable = .true.
+        end if
+    end function modifiable
+
+    !> Delete the records marked in `drop` and rebuild the name index.
+    subroutine remove_records(self, drop)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'a'
+        logical, intent(in) :: drop(:)  !! drop(i) removes record i (size n_records)
+        integer :: i, k
+        if (.not. any(drop)) return
+        k = 0
+        do i = 1, self%n_records
+            if (drop(i)) cycle
+            k = k + 1
+            if (k /= i) self%records(k) = self%records(i)
+        end do
+        self%n_records = k
+        deallocate(self%hash_slots)
+        call build_index(self)
+        self%dirty = .true.
+    end subroutine remove_records
+
+    !> In mode 'a', open the staging file that added entries are written to.
+    subroutine open_staging(self)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w' or 'a'; error set on failure
+        integer :: ios
+        character(len=256) :: iomsg
+        if (self%mode /= 'a' .or. self%staging) return
+        self%tmp_name = self%filename//'.zip-fortran-new'
+        open(newunit=self%out_unit, file=self%tmp_name, status='replace', action='readwrite', &
+             access='stream', form='unformatted', iostat=ios, iomsg=iomsg)
+        if (ios /= 0) then
+            call self%err%set(ZIP_ERR_IO, 'cannot create "'//self%tmp_name//'": '//trim(iomsg))
+            return
+        end if
+        self%staging = .true.
+        self%write_pos = 0
+        self%high_water = 0
+    end subroutine open_staging
+
+    !> Write the edited archive to a new file and put it in place of the
+    !> original. Each entry gets a fresh local header (current name, no
+    !> data descriptor, no local extra field) followed by its compressed
+    !> data copied unchanged. If this fails before the original is replaced,
+    !> nothing on disk has changed and the archive's state is as before.
+    subroutine rewrite_archive(self)
+        class(zip_archive), intent(inout) :: self  !! an archive open in mode 'a'; its error is set on failure
+        type(central_record), allocatable :: recs(:)
+        type(memory_sink) :: tail
+        integer(int8), allocatable :: hdr(:), buf(:)
+        integer(int64) :: pos, data_offset, done, src_size
+        character(len=:), allocatable :: out_name
+        character(len=256) :: iomsg
+        integer :: i, u, ios, k, src_unit
+        logical :: local64
+
+        out_name = self%filename//'.zip-fortran-tmp'
+        open(newunit=u, file=out_name, status='replace', action='write', &
+             access='stream', form='unformatted', iostat=ios, iomsg=iomsg)
+        if (ios /= 0) then
+            call self%err%set(ZIP_ERR_IO, 'cannot create "'//out_name//'": '//trim(iomsg))
+            return
+        end if
+        allocate(buf(zip_chunk_size))
+        ios = 0
+        pos = 0
+        do i = 1, self%n_records
+            call locate_data(self, i, data_offset)
+            if (.not. self%err%ok()) then
+                self%err%message = self%err%message//' (reading "'//self%records(i)%name//'")'
+                exit
+            end if
+        end do
+        if (self%err%ok()) recs = self%records(1:self%n_records)
+        do i = 1, self%n_records
+            if (.not. self%err%ok()) exit
+            associate (r => recs(i))
+                if (r%staged) then
+                    src_unit = self%out_unit
+                    src_size = self%write_pos
+                else
+                    src_unit = self%unit
+                    src_size = self%file_size
+                end if
+                data_offset = r%data_offset
+                local64 = self%force_zip64 .or. r%usize >= max_u32 .or. r%csize >= max_u32
+                r%flags = ibclr(r%flags, flag_data_descriptor)
+                if (local64 .or. pos >= max_u32) then
+                    r%version_needed = max(r%version_needed, zip64_version)
+                    if (iand(r%version_made_by, 255) < zip64_version) &
+                        r%version_made_by = iand(r%version_made_by, 65280) + zip64_version
+                end if
+                hdr = local_header_bytes(r, local64)
+                write(u, pos=pos + 1, iostat=ios, iomsg=iomsg) hdr
+                r%local_offset = pos
+                pos = pos + size(hdr)
+                r%data_offset = pos
+                r%staged = .false.
+                done = 0
+                do while (done < r%csize .and. ios == 0 .and. self%err%ok())
+                    k = int(min(int(zip_chunk_size, int64), r%csize - done))
+                    call read_at(src_unit, src_size, data_offset + done, buf(1:k), self%err)
+                    if (self%err%ok()) write(u, iostat=ios, iomsg=iomsg) buf(1:k)
+                    done = done + k
+                end do
+                pos = pos + r%csize
+            end associate
+            if (ios /= 0) call self%err%set(ZIP_ERR_IO, 'cannot write "'//out_name//'": '//trim(iomsg))
+            if (.not. self%err%ok()) self%err%message = self%err%message//' (copying "'//recs(i)%name//'")'
+        end do
+        if (self%err%ok()) call archive_end(self, recs, pos, tail)
+        if (self%err%ok()) then
+            write(u, pos=pos + 1, iostat=ios, iomsg=iomsg) tail%data(1:tail%n)
+            if (ios == 0) close(u, iostat=ios, iomsg=iomsg)
+            if (ios /= 0) call self%err%set(ZIP_ERR_IO, 'cannot write "'//out_name//'": '//trim(iomsg))
+        end if
+        if (.not. self%err%ok()) then
+            close(u, status='delete', iostat=ios)
+            return
+        end if
+
+        ! The original must be closed before it can be replaced (Windows).
+        close(self%unit, iostat=ios)
+        call zip_replace_file(out_name, self%filename, ios)
+        if (ios /= 0) then
+            call self%err%set(ZIP_ERR_IO, 'cannot rename "'//out_name//'" to "'//self%filename//'"')
+            call zip_delete_file(out_name, ios)
+        end if
+        ! Either way the old unit is gone: reopen what is now at filename.
+        open(newunit=self%unit, file=self%filename, status='old', action='read', &
+             access='stream', form='unformatted', iostat=ios)
+        if (ios /= 0) then
+            self%opened = .false.
+            if (self%err%ok()) call self%err%set(ZIP_ERR_IO, 'cannot reopen "'//self%filename//'"')
+        end if
+        if (self%err%ok()) then
+            self%records(1:self%n_records) = recs
+            inquire(unit=self%unit, size=self%file_size)
+            self%cd_start = pos
+            self%dirty = .false.
+        end if
+    end subroutine rewrite_archive
+
+    ! ------------------------------------------------------------------------
     ! helpers
     ! ------------------------------------------------------------------------
 
@@ -1159,8 +1540,8 @@ contains
         readable = .false.
         if (.not. self%opened) then
             call self%err%set(ZIP_ERR_ARGUMENT, 'archive is not open')
-        else if (self%mode /= 'r') then
-            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is open for writing; close it and reopen it to read')
+        else if (self%mode == 'w') then
+            call self%err%set(ZIP_ERR_ARGUMENT, 'archive is open in mode ''w''; close it and reopen it to read')
         else
             readable = .true.
         end if

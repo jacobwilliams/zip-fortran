@@ -3,6 +3,7 @@
 !>
 !> Usage: interop_write OUTDIR FILE...
 !>        interop_write --large OUTDIR
+!>        interop_write --modify ARCHIVE
 !>
 !> Creates OUTDIR/level0.zip .. OUTDIR/level9.zip, each holding every FILE
 !> (named by its path) plus a directory, an empty file, a non-ASCII name
@@ -12,6 +13,10 @@
 !> With --large, creates only OUTDIR/large.zip: a stored and a deflated
 !> entry of 4 GiB + 12345 bytes (zeros ending in 'x') and a small entry
 !> after them, so sizes and offsets need ZIP64. Needs about 4.5 GB of disk.
+!>
+!> With --modify, edits ARCHIVE in place (mode 'a'): removes remove_me.txt,
+!> renames rename_me.txt to renamed/done.txt, extracts and removes
+!> extract_me.txt, and adds added.txt and the directory added_dir/.
 program interop_write
     use, intrinsic :: iso_fortran_env, only: int64
     use zip_fortran
@@ -28,6 +33,10 @@ program interop_write
     end if
     if (argument(1) == '--large') then
         call write_large(argument(2))
+        stop
+    end if
+    if (argument(1) == '--modify') then
+        call modify(argument(2))
         stop
     end if
     outdir = argument(1)
@@ -71,6 +80,26 @@ program interop_write
     call check('close many')
 
 contains
+
+    !> Edit an archive written by another tool (see the program description).
+    subroutine modify(path)
+        character(len=*), intent(in) :: path  !! archive to edit in place
+        character(len=:), allocatable :: text
+        call z%open(path, mode='a', stat=ist, errmsg=errmsg)
+        call check('open for modify')
+        call z%remove('remove_me.txt', stat=ist, errmsg=errmsg)
+        call check('remove')
+        call z%rename('rename_me.txt', 'renamed/done.txt', stat=ist, errmsg=errmsg)
+        call check('rename')
+        call z%extract('extract_me.txt', to_string=text, remove=.true., stat=ist, errmsg=errmsg)
+        call check('extract and remove')
+        call z%add_string('added.txt', 'extracted: '//text, stat=ist, errmsg=errmsg)
+        call check('add')
+        call z%add_dir('added_dir', stat=ist, errmsg=errmsg)
+        call check('add dir')
+        call z%close(stat=ist, errmsg=errmsg)
+        call check('close modified')
+    end subroutine modify
 
     !> Write OUTDIR/large.zip (see the program description).
     subroutine write_large(dir)

@@ -85,15 +85,31 @@ contains
         if (path(len(path):len(path)) /= '/' .and. path(len(path):len(path)) /= '\') call zip_make_dir(path, stat)
     end subroutine zip_make_dirs
 
-    !> Move `tmp` to `dest`, replacing `dest` if it exists. Unlike C `rename`,
-    !> this behaves the same on Windows and POSIX.
+    !> Move `tmp` to `dest`, replacing `dest` if it exists, the same way on
+    !> Windows and POSIX. `dest` is never lost: either it is replaced, or on
+    !> failure it is left as it was.
+    !>
+    !> On POSIX the first `rename` replaces `dest` atomically. Where `rename`
+    !> will not replace an existing file (Windows), `dest` is first renamed
+    !> to a backup, which is put back if `tmp` cannot take its place.
     subroutine zip_replace_file(tmp, dest, stat)
         character(len=*), intent(in) :: tmp  !! finished file to move into place
         character(len=*), intent(in) :: dest  !! final name
         integer, intent(out) :: stat  !! 0 on success, nonzero on failure
+        character(len=:), allocatable :: bak
         integer :: ios
-        if (zip_file_exists(dest)) call zip_delete_file(dest, ios)
         call zip_rename_file(tmp, dest, stat)
+        if (stat == 0 .or. .not. zip_file_exists(dest)) return
+        bak = dest//'.zip-fortran-bak'
+        if (zip_file_exists(bak)) call zip_delete_file(bak, ios)
+        call zip_rename_file(dest, bak, stat)
+        if (stat /= 0) return
+        call zip_rename_file(tmp, dest, stat)
+        if (stat /= 0) then
+            call zip_rename_file(bak, dest, ios)
+            return
+        end if
+        call zip_delete_file(bak, ios)
     end subroutine zip_replace_file
 
     !> Delete a file. `stat` is nonzero if it did not exist or could not be removed.

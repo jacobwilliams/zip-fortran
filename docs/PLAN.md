@@ -28,9 +28,10 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
-- **Phases 0 to 4 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
+- **Phases 0 to 5 are done.** The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
 - New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed sizes match zlib's at every level.
+- Existing archives can be modified (mode `'a'`): entries can be added, removed, renamed, or extracted and removed, and the changes committed safely.
 - ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
@@ -68,12 +69,14 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 
   So every source file is plain `.f90`, and the same code is compiled everywhere.
 - `mkdir` is bound with the POSIX signature `int mkdir(const char*, mode_t)` on every platform. On Windows, MinGW's `mkdir` is a 1-argument alias for `_mkdir`. Under the x64 and ARM64 register calling conventions, the extra `mode` argument is ignored. Windows CI checks this.
-- C `rename` replaces an existing file on POSIX but fails on Windows. To replace an archive the same way on every platform:
-  1. rename the original to a backup name
-  2. rename the temp file to the original name
-  3. delete the backup in Fortran
+- **Replacing a file** (`zip_replace_file`):
+  - C `rename` replaces an existing file on POSIX, atomically, so that is tried first.
+  - Where it fails because the destination exists (Windows), the fallback is:
+    1. rename the original to a backup name (`.zip-fortran-bak`)
+    2. rename the temp file to the original name
+    3. delete the backup in Fortran
 
-  If step 2 fails, the backup is renamed back. At no point is the original lost.
+    If step 2 fails, the backup is renamed back. At no point is the original lost.
 - **Path separator:** the library always builds local paths with `/`, which the Windows C runtime and gfortran accept. Paths given by the caller are used as they are. When checking entry names (zip slip), the same rules apply **on every platform**, so an archive extracts the same way everywhere:
   - `\` is treated as a separator.
   - Absolute paths, drive letters, `..` components, `:` (which would create an NTFS alternate data stream) and control characters are rejected. Entry names inside the archive always use `/`, as the format requires.
@@ -104,10 +107,21 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
   - **Local header:** its size must be fixed before the data is written, so it carries ZIP64 sizes when the input is within 4 MiB of 4 GiB. That margin is safe because deflate output is never more than 0.1% larger than its input. Input sizes are always known, since they come from a file or an array. These entries are version 4.5.
 
 ### 7. Modifying archives
-- Edits (removing or renaming entries, extracting with removal, adding to an existing archive) are queued, then applied when the archive is closed (or when `commit()` is called).
-- Applying them writes a temp file in the same directory. Entries that are kept are copied as raw compressed bytes, without recompressing them.
-- When writing succeeds, the temp file replaces the original using the backup-and-rename sequence in design decision 3. A failure at any point leaves the original archive untouched.
-- Adding entries in `'a'` mode doesn't rewrite anything: the new data overwrites the old central directory at the end of the file, and a new central directory is written after it. The full rewrite is only needed when entries are removed or renamed.
+- **Mode `'a'`** opens an existing archive for reading and editing. On a missing file it creates one, like Python.
+- **Edits are applied at commit:**
+  - Removing, renaming, and extracting with `remove=.true.` change the in-memory entry list at once. `count`, `find` and indices reflect them, and indices after a removed entry shift down.
+  - Added entries are compressed into a staging file, `<archive>.zip-fortran-new`. They can be read, renamed or removed before commit, like any other entry.
+- **Committing** (`close`, or `commit()` to keep the archive open):
+  - Writes a complete new archive, `<archive>.zip-fortran-tmp`.
+  - Each kept entry gets a fresh local header (its current name, no data descriptor, no local extra field), followed by its compressed data copied byte for byte. Nothing is recompressed.
+  - Central extra fields, entry comments (as raw bytes), attributes and timestamps are kept. Bytes before the archive, such as a self-extractor stub, are not.
+  - The new file then replaces the original (design decision 3).
+- **Failures:**
+  - A failure before the replacement leaves the original untouched and deletes the temp file.
+  - After a failed `commit()`, the edits are still pending. After a failed `close`, the archive is closed.
+  - `close(discard=.true.)` drops all edits.
+- **Rejected alternative:** appending by overwriting the old central directory in place. A failure part-way would destroy the archive, which breaks the guarantee above. So appending costs one raw copy of the archive, like removing or renaming.
+- **Checked once:** each entry's local header is checked the first time its data is needed, and the data's position is remembered. That is how a renamed entry can still be read, and copied, before commit.
 
 ## Module layout
 
@@ -177,7 +191,7 @@ call z%rename('a.txt', 'b.txt', stat=ist)
 call z%set_comment('archive comment')
 
 ! close: in 'w'/'a' modes this writes the central directory and commits edits
-call z%commit(stat=ist)   ! optional: apply queued edits now and keep the archive open
+call z%commit(stat=ist)   ! optional: apply edits now and keep the archive open (done)
 call z%close(stat=ist)
 call z%close(discard=.true.)   ! mode 'w': abandon the new archive (done)
 ```
@@ -223,7 +237,7 @@ Options:
 | `test` | `fpm test` with debug flags |
 | `test-release` | `fpm test --profile release` |
 | `fixtures` | Regenerate the fixture archives with Python (`pixi run -e py fixtures`) |
-| `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level; `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python-written archives are covered by the committed fixtures |
+| `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level, a forced-ZIP64 archive and a 70,000-entry archive. `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python also writes archives (comments, extra field, data descriptors, ZIP64) that zip-fortran then modifies (remove, rename, extract and remove, add) and Python checks. Reading Python-written archives is covered by the committed fixtures |
 | `interop-large` | `interop` plus a ZIP64 archive over 4 GiB, with an entry past the 4 GiB offset (about 4.5 GB of disk, about 30 s) |
 | `test-large` | `test-release` plus the opt-in over-4-GiB ZIP64 round trip (`ZIP_LARGE_TESTS=1`; about 4.5 GB of disk, about 20 s) |
 | `bench` | Throughput against `zip`/`unzip` and Python `zipfile` |
@@ -239,7 +253,16 @@ Options:
   - directories, UTF-8 names, archive and entry comments
   - data descriptors, ZIP64, many entries
 - **Malformed archives:** truncated, bad signatures, bad offsets, bad CRC, path traversal, zip bombs.
-- **Modify:** remove, rename, extract with removal (single entries and all entries) and append. The rewritten archive must verify in both Fortran and Python. A simulated failure part-way through must leave the original intact. A failed extraction must leave its entry in the archive.
+- **Modify** (`test/test_modify.f90`, 16 tests):
+  - **Edits:** append, remove, rename, extract with removal (single entries and all entries), and staged entries read, renamed and removed before commit.
+  - **Sessions:** `commit()` keeping the archive open, mode `'a'` creating a missing file, wrong modes, `force_zip64`.
+  - **Foreign archives:** fixtures written by Python (comments, data descriptors, CP437, ZIP64, deflate variety) survive a rewrite.
+  - **Simulated failures:**
+    - An entry whose local header is damaged can't be copied.
+    - A directory is in the way of the temp file.
+    - In both cases the original is unchanged byte for byte, and no temp files are left.
+  - **Failed extraction:** the entry stays in the archive.
+  - **Python:** archives modified by zip-fortran verify there too (see `interop`).
 - **OS layer:** mkdir (nested and already existing), replacing an existing archive, delete, copy. These run on all 3 operating systems in CI.
 - **ZIP64:**
   - **Fixtures:** Python's `zipfile`, with its ZIP64 limits patched to zero, writes ZIP64 extra fields, the ZIP64 end record and locator into small archives (`zip64.zip`, and `zip64_prefixed.zip` for the self-extractor offset correction).
@@ -260,7 +283,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-la
 | **2** ✅ | `zip_stream`, `zip_inflate`; extract to file, directory, string or bytes; `extract_all`; `zip_path` (CP437, zip slip); safety limits; overlap check | Reads every fixture; malformed-archive suite and fuzzing never crash |
 | **3** ✅ | Writer: stored entries first, then `zip_deflate` (fixed Huffman, then dynamic Huffman with lazy matching and levels) | Python `zipfile` reads all our output; compressed size within about 10% of zlib at the same level |
 | **4** ✅ | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
-| **5** | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
+| **5** ✅ | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
 | **6** | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
 
 Phases 2 and 3 are the bulk of the work and the riskiest: they are the
@@ -272,7 +295,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 - CRC-32 above 1 GB/s with slicing-by-8 at `-O3`.
 - Deflate within about 10% of zlib's compressed size. Measured: equal to zlib, to within a few bytes, at every level from 1 to 9 on 4.5 MB of text, CSV, source code and binary data. Writing all ten levels takes about 1.45× zlib's time, CRC included.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
-- Removing or renaming an entry costs one raw byte copy of the archive, with no recompression.
+- Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
 
 ## Decisions log
 
@@ -287,6 +310,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Deflate design | zlib's: hash chains, zlib's per-level parameters, lazy matching from level 4, 16K-symbol blocks, each written stored, fixed or dynamic, whichever is smallest |
 | Incompressible entries | Stored, never larger than the input |
 | ZIP64 | Automatic, only where needed (like Info-ZIP and Python); `force_zip64` for readers or tests that want it. The ZIP64 end record is looked for where the locator says, then where it must be if data was prepended. |
+| Modifying archives | Always a full rewrite to a new file plus a safe replace, never in place, so a failure can't damage the original (Phase 5). Edits take effect in memory at once; added data is staged in a separate file. |
 | Central directory size | Read into memory whole, so limited to 2 GiB (over 30 million entries); larger is `ZIP_ERR_UNSUPPORTED` |
 
 ## References
@@ -310,6 +334,8 @@ Lessons from implementation that aren't obvious from the code:
 - **Never pass one variable as both an `intent(in)` argument and an `intent(out)` allocatable.** The `intent(out)` deallocates it on entry, so the input is gone before it is read (found in `add_file`).
 - **Python can write tiny ZIP64 fixtures:** set `zipfile.ZIP64_LIMIT` and `zipfile.ZIP_FILECOUNT_LIMIT` to 0, and write each entry with `open(..., 'w', force_zip64=True)`. Otherwise `writestr` refuses even empty entries.
 - **gfortran's `-Winteger-division`** flags constant expressions like `max_u32 / 1024`. Write the resulting constant instead.
+- **Fortran's `.and.` doesn't short-circuit.** `if (rm .and. .not. modifiable(self))` calls `modifiable` even when `rm` is false, and `if (err%ok() .and. f(x))` evaluates `f(x)` even when `x` was never set. Use nested `if`s whenever the second operand has side effects or needs the first to hold.
+- **Standard Fortran can't remove a directory.** Tests that block a path with a directory leave it there, so they must still work when it already exists.
 - **Fortran can't truncate a file.** When a failed or re-stored entry left bytes past the end, the writer copies the good prefix to a new file instead.
 - **`achar(i)` is only defined for 0–127** and gfortran warns (`-Wsurprising`) above that. Build UTF-8 bytes with `char(i)`.
 - **fpm examples need `[[example]]` entries** because `auto-examples` is off. Programs under `test/` would be run as tests, so the interop writer lives in `example/`.

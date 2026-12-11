@@ -241,7 +241,7 @@ contains
         call z%open(fixture('does-not-exist.zip'), stat=ist, errmsg=msg)
         call check(error, ist, ZIP_ERR_IO, 'missing file'); if (allocated(error)) return
         call check(error, .not. z%is_open(), 'not open after failure'); if (allocated(error)) return
-        call z%open(fixture('stored.zip'), mode='a', stat=ist)
+        call z%open(fixture('stored.zip'), mode='x', stat=ist)
         call check(error, ist, ZIP_ERR_ARGUMENT, 'unknown mode'); if (allocated(error)) return
 
         call open_ok(z, 'stored.zip', error); if (allocated(error)) return

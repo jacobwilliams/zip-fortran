@@ -66,7 +66,10 @@ module zip_format
         character(len=:), allocatable :: name      !! UTF-8 name (converted from CP437 if not flagged UTF-8)
         character(len=:), allocatable :: raw_name  !! name bytes exactly as stored
         character(len=:), allocatable :: comment   !! UTF-8 comment (converted like the name)
+        character(len=:), allocatable :: raw_comment  !! comment bytes exactly as stored
         integer(int8), allocatable :: extra(:)
+        integer(int64) :: data_offset = -1     !! 0-based offset of the data once its local header is checked
+        logical :: staged = .false.            !! data is in the staging file of a modified archive
     end type central_record
 
     public :: dos_to_datetime, datetime_to_dos
@@ -363,7 +366,8 @@ contains
         q = q + n_name
         rec%extra = cd(q : q + n_extra - 1)
         q = q + n_extra
-        rec%comment = bytes_to_string(cd(q : q + n_comment - 1))
+        rec%raw_comment = bytes_to_string(cd(q : q + n_comment - 1))
+        rec%comment = rec%raw_comment
         p = q + n_comment
         if (btest(rec%flags, flag_utf8)) then
             rec%name = rec%raw_name
@@ -578,7 +582,7 @@ contains
         end if
     end function local_header_bytes
 
-    !> Central directory header for `rec` (no comment).
+    !> Central directory header for `rec`, with its raw comment.
     !>
     !> Sizes and the offset that do not fit in 32 bits, or all three with
     !> `force_zip64`, go in a ZIP64 extra field. Any other extra blocks of
@@ -588,8 +592,11 @@ contains
         logical, intent(in) :: force_zip64  !! put all three values in a ZIP64 extra field
         integer(int8), allocatable :: b(:)
         integer(int8), allocatable :: other(:), z64(:)
+        character(len=:), allocatable :: comment
         logical :: big_u, big_c, big_o
         integer :: q, k
+        comment = ''
+        if (allocated(rec%raw_comment)) comment = rec%raw_comment
         big_u = force_zip64 .or. rec%usize >= max_u32
         big_c = force_zip64 .or. rec%csize >= max_u32
         big_o = force_zip64 .or. rec%local_offset >= max_u32
@@ -612,7 +619,7 @@ contains
         else
             allocate(other(0))
         end if
-        allocate(b(central_header_size + len(rec%raw_name) + size(z64) + size(other)))
+        allocate(b(central_header_size + len(rec%raw_name) + size(z64) + size(other) + len(comment)))
         call put_u32(b, 1, sig_central_header)
         call put_u16(b, 5, int(rec%version_made_by, int32))
         call put_u16(b, 7, int(rec%version_needed, int32))
@@ -625,7 +632,7 @@ contains
         call put_u32(b, 25, merge(max_u32, rec%usize, big_u))
         call put_u16(b, 29, int(len(rec%raw_name), int32))
         call put_u16(b, 31, int(size(z64) + size(other), int32))
-        call put_u16(b, 33, 0_int32)
+        call put_u16(b, 33, int(len(comment), int32))
         call put_u16(b, 35, 0_int32)
         call put_u16(b, 37, int(rec%internal_attr, int32))
         call put_u32(b, 39, rec%external_attr)
@@ -633,7 +640,10 @@ contains
         q = central_header_size + len(rec%raw_name)
         b(central_header_size + 1 : q) = string_to_bytes(rec%raw_name)
         b(q + 1 : q + size(z64)) = z64
-        b(q + size(z64) + 1 :) = other
+        q = q + size(z64)
+        b(q + 1 : q + size(other)) = other
+        q = q + size(other)
+        b(q + 1 :) = string_to_bytes(comment)
     end function central_header_bytes
 
     !> End-of-central-directory record. Values too large for their fields
