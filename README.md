@@ -151,20 +151,20 @@ Zstandard:
 
 | operation                 | zip-fortran | [libzstd](https://github.com/facebook/zstd) (Python) |
 |---------------------------|------------:|--------------:|
-| write, level 1            |    329 MB/s |      649 MB/s |
-| write, level 3            |    224 MB/s |      442 MB/s |
-| write, level 9            |     53 MB/s |      101 MB/s |
-| write, level 19           |    2.6 MB/s |      3.3 MB/s |
-| read, level 1 archive     |    701 MB/s |     1888 MB/s |
-| read, level 3 archive     |    871 MB/s |     1683 MB/s |
-| read, level 9 archive     |    910 MB/s |     1806 MB/s |
-| read, level 19 archive    |    933 MB/s |     1847 MB/s |
+| write, level 1            |    320 MB/s |      628 MB/s |
+| write, level 3            |    219 MB/s |      425 MB/s |
+| write, level 9            |     59 MB/s |      101 MB/s |
+| write, level 19           |    2.5 MB/s |      3.4 MB/s |
+| read, level 1 archive     |    691 MB/s |     1822 MB/s |
+| read, level 3 archive     |    861 MB/s |     1680 MB/s |
+| read, level 9 archive     |    907 MB/s |     1777 MB/s |
+| read, level 19 archive    |    936 MB/s |     1890 MB/s |
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
 Deflate decompression is about 8–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.91 MB vs zlib's 20.23 MB; level 6: 18.26 vs 18.40 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
-Zstandard compression runs at about half libzstd's speed at levels 1–9 and at about 80% of it at level 19. Output sizes match libzstd's to within 0.1% at levels 3–19 and are 4% smaller at level 1 (level 1: 17.16 MB vs 17.87 MB; level 3: 17.23 vs 17.22 MB; level 9: 16.66 vs 16.68 MB; level 19: 15.51 vs 15.51 MB). Decompression runs at 37% (level 1) to about half (levels 3–19) of libzstd's speed, as fast as our inflate or faster. libzstd's hand-tuned C uses SIMD, prefetching and a faster match finder for levels 5–15.
+Zstandard compression runs at about half libzstd's speed at levels 1 and 3, 60% at level 9 and three quarters at level 19. Output sizes match libzstd's to within 0.1% at levels 3–19 and are 4% smaller at level 1 (level 1: 17.16 MB vs 17.92 MB; level 3: 17.23 vs 17.22 MB; level 9: 16.68 vs 16.68 MB; level 19: 15.51 vs 15.51 MB). Decompression runs at 38% (level 1) to about half (levels 3–19) of libzstd's speed, as fast as our inflate or faster. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
 
 Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
 

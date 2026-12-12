@@ -9,8 +9,10 @@
 !>
 !>  * `fast`: one hash table, greedy, with a repeat-offset check;
 !>  * `dfast`: a long (8-byte) and a short hash table;
-!>  * `greedy`, `lazy`, `lazy2`: hash chains, looking 0, 1 or 2 positions
-!>    ahead for a better match (`btlazy2` uses these chains too);
+!>  * `greedy`, `lazy`, `lazy2`: look 0, 1 or 2 positions ahead for a
+!>    better match. Matches come from the row match finder when the
+!>    window is over 16 KiB, else from hash chains (`btlazy2` uses these
+!>    chains too);
 !>  * `btopt`, `btultra`, `btultra2`: optimal parsing over a binary tree of
 !>    matches, in `zip_zstd_opt`.
 !>
@@ -21,6 +23,12 @@
 !> Hashes multiply a 32-bit value by an odd constant below 2**31, so the
 !> product always fits in 63 bits (standard Fortran has no wrap-around
 !> arithmetic).
+!>
+!> The row match finder (the reference's default for these strategies)
+!> splits the hash table into rows of 16, 32 or 64 recent positions. Each
+!> slot also keeps an 8-bit tag (more bits of the hash), so one search
+!> compares the row's tags, several at a time, and only looks at the
+!> positions whose tag matches: no chain to follow through memory.
 !>
 !> Ported from `zstd_fast.c`, `zstd_double_fast.c` and `zstd_lazy.c` of
 !> https://github.com/facebook/zstd (BSD licence,
@@ -50,6 +58,18 @@ module zip_zstd_match
     integer, parameter :: search_strength = 8
     !> Largest size (log2) of the 3-byte hash table of the optimal parsers.
     integer, parameter :: hash3_log_max = 17
+    !> Row match finder: bits of the hash kept as a tag in each slot.
+    integer, parameter :: row_tag_bits = 8
+    !> Row match finder: when more than `row_skip_threshold` positions wait
+    !> to be inserted (after a long match), insert only the first
+    !> `row_update_first` and the last `row_update_last` of them.
+    integer, parameter :: row_skip_threshold = 384, row_update_first = 96, row_update_last = 32
+    !> Row match finder: the parser stops this many bytes earlier (the
+    !> reference's hash cache looks ahead).
+    integer, parameter :: row_cache_size = 8
+    !> Lazy parsers: past this step over data without matches, only the
+    !> positions searched are inserted.
+    integer, parameter :: lazy_skipping_step = 8
     !> Odd multipliers below 2**31 for hashing (products fit in 63 bits).
     integer(int64), parameter :: k1 = 1640531527_int64, k2 = 2034339301_int64
     integer(int64), parameter :: m32 = 4294967295_int64
@@ -86,6 +106,9 @@ module zip_zstd_match
         integer, allocatable :: hash(:)           !! hash table: newest position per hash
         integer, allocatable :: hash2(:)          !! dfast: short hash table; opt: unused
         integer, allocatable :: chain(:)          !! hash chains (lazy) or binary tree (opt, 2 per entry)
+        integer(int8), allocatable :: tags(:)     !! row match finder: tag of each hash slot (slot 0 of a row: its head)
+        integer :: row_log = 0                    !! row match finder: log2 of the slots per row (0: not used)
+        logical :: lazy_skipping = .false.        !! lazy parsers: inserting only the positions searched
         integer :: next_to_update = 0             !! first position not yet inserted
         integer :: frame_start = 0                !! first position of the frame (data before is not ours)
     end type match_state
@@ -213,7 +236,23 @@ contains
             if (cycle_log > p%window_log) p%chain_log = p%chain_log - (cycle_log - p%window_log)
         end if
         p%window_log = max(p%window_log, 10)
+        ! The row hash (hash_log - row_log + row_tag_bits bits) must fit in
+        ! 30 bits (hash_bytes; the reference allows 32).
+        if (uses_rows(p)) p%hash_log = min(p%hash_log, 30 - row_tag_bits + row_log_of(p))
     end function zstd_level_params
+
+    !> Whether the parameters select the row match finder: the greedy and
+    !> lazy strategies with a window over 16 KiB (ZSTD_resolveRowMatchFinderMode).
+    pure logical function uses_rows(p)
+        type(zstd_params), intent(in) :: p  !! compression parameters
+        uses_rows = p%strategy >= strat_greedy .and. p%strategy <= strat_lazy2 .and. p%window_log > 14
+    end function uses_rows
+
+    !> log2 of the slots per row: 16 to 64, following the search depth.
+    pure integer function row_log_of(p)
+        type(zstd_params), intent(in) :: p  !! compression parameters
+        row_log_of = max(4, min(p%search_log, 6))
+    end function row_log_of
 
     ! ------------------------------------------------------------------------
     ! window and tables
@@ -230,10 +269,12 @@ contains
         if (allocated(ms%hash)) deallocate(ms%hash)
         if (allocated(ms%hash2)) deallocate(ms%hash2)
         if (allocated(ms%chain)) deallocate(ms%chain)
+        if (allocated(ms%tags)) deallocate(ms%tags)
         allocate(ms%win(0:cap + win_pad - 1))
         ms%win = 0
         allocate(ms%hash(0:2**p%hash_log - 1))
         ms%hash = -1
+        ms%row_log = 0
         select case (p%strategy)
         case (strat_fast)
             allocate(ms%hash2(0:0), ms%chain(0:0))
@@ -241,8 +282,15 @@ contains
             allocate(ms%hash2(0:2**p%chain_log - 1), ms%chain(0:0))
             ms%hash2 = -1
         case (strat_greedy:strat_btlazy2)
-            allocate(ms%hash2(0:0), ms%chain(0:2**p%chain_log - 1))
-            ms%chain = -1
+            if (uses_rows(p)) then
+                ! Rows of the hash table; no chains.
+                ms%row_log = row_log_of(p)
+                allocate(ms%hash2(0:0), ms%chain(0:0), ms%tags(0:2**p%hash_log - 1))
+                ms%tags = 0
+            else
+                allocate(ms%hash2(0:0), ms%chain(0:2**p%chain_log - 1))
+                ms%chain = -1
+            end if
         case default
             ! Binary tree: two links (smaller, larger) for each of the
             ! 2**(chain_log-1) most recent positions; hash2 is the 3-byte
@@ -256,12 +304,15 @@ contains
             ms%hash2 = -1
             ms%chain = -1
         end select
+        if (.not. allocated(ms%tags)) allocate(ms%tags(0:0))
+        ms%lazy_skipping = .false.
         ms%next_to_update = 0
         ms%frame_start = 0
     end subroutine ms_init
 
     !> Move the window's data down by `shift` bytes and rebase every stored
-    !> position (positions that fall below 0 become -1, "none").
+    !> position (positions that fall below 0 become -1, "none"). Row tags
+    !> depend only on the data, and stay.
     subroutine ms_slide(ms, shift, data_end)
         type(match_state), intent(inout) :: ms  !! the state
         integer, intent(in) :: shift  !! bytes to drop from the front
@@ -678,6 +729,8 @@ contains
         ip = istart
         anchor = istart
         ilimit = iend - 8
+        if (ms%row_log > 0) ilimit = ilimit - row_cache_size
+        ms%lazy_skipping = .false.
         if (ip == fstart) ip = ip + 1
         rep1 = valid_rep(ss%rep(1), ip, fstart, wsize)
         rep2 = valid_rep(ss%rep(2), ip, fstart, wsize)
@@ -695,7 +748,7 @@ contains
                 end if
             end if
             if (.not. (depth == 0 .and. is_rep)) then
-                call hc_find(ms, ip, iend, mls, ml2, off2)
+                call search(ml2, off2)
                 if (ml2 > ml) then
                     ml = ml2
                     off = off2
@@ -706,6 +759,10 @@ contains
             if (ml < 4) then
                 step = shiftr(ip - anchor, search_strength) + 1
                 ip = ip + step
+                ! After about 2 KiB without a match, insert only the
+                ! positions searched (not for btlazy2's stand-in chains,
+                ! as the reference's binary tree does not skip).
+                ms%lazy_skipping = step > lazy_skipping_step .and. ms%p%strategy <= strat_lazy2
                 cycle
             end if
             ! Look ahead for a better match.
@@ -731,6 +788,7 @@ contains
             rep2 = ss%rep(2)
             ip = start + ml
             anchor = ip
+            ms%lazy_skipping = .false.
             ! Immediate repeat-offset matches.
             do while (ip <= ilimit)
                 if (rep2 > ip - fstart .or. rep2 > wsize) exit
@@ -745,6 +803,17 @@ contains
         end do
 
     contains
+
+        !> The longest match at ip, from the rows or the hash chains.
+        subroutine search(best, best_off)
+            integer, intent(out) :: best  !! its length (< 4 if none)
+            integer, intent(out) :: best_off  !! its distance
+            if (ms%row_log > 0) then
+                call row_find(ms, ip, iend, mls, best, best_off)
+            else
+                call hc_find(ms, ip, iend, mls, best, best_off)
+            end if
+        end subroutine search
 
         !> Coded offset value of the current choice (repeat offset 1 is 1).
         integer function cur_ofb()
@@ -776,7 +845,7 @@ contains
         subroutine try_search(bonus, took)
             integer, intent(in) :: bonus  !! bonus of the current choice
             logical, intent(out) :: took  !! whether the match was taken
-            call hc_find(ms, ip, iend, mls, ml2, off2)
+            call search(ml2, off2)
             took = ml2 >= 4 .and. ml2 * 4 - highbit(off2 + 3) > ml * 4 - highbit(cur_ofb()) + bonus
             if (took) then
                 ml = ml2
@@ -788,8 +857,9 @@ contains
 
     end subroutine block_lazy
 
-    !> Insert the positions up to ip into the hash chains and return the
-    !> longest match at ip found in 2**search_log links (ZSTD_HcFindBestMatch).
+    !> Insert the positions up to ip into the hash chains (only one while
+    !> skipping) and return the longest match at ip found in 2**search_log
+    !> links (ZSTD_HcFindBestMatch).
     subroutine hc_find(ms, ip, iend, mls, best, best_off)
         type(match_state), intent(inout) :: ms  !! the state
         integer, intent(in) :: ip  !! position to match
@@ -803,6 +873,7 @@ contains
             h = hash_bytes(ms%win, idx, mls, ms%p%hash_log)
             ms%chain(iand(idx, cmask)) = ms%hash(h)
             ms%hash(h) = idx
+            if (ms%lazy_skipping) exit  ! only one position while skipping
         end do
         ms%next_to_update = max(ms%next_to_update, ip)
         h = hash_bytes(ms%win, ip, mls, ms%p%hash_log)
@@ -843,6 +914,171 @@ contains
             attempts = attempts - 1
         end do
     end subroutine hc_search
+
+    ! ------------------------------------------------------------------------
+    ! row match finder (ZSTD_RowFindBestMatch)
+    ! ------------------------------------------------------------------------
+
+    !> Insert the positions up to ip into the rows, look up the row of ip
+    !> and return the longest match among its positions whose tag matches
+    !> (at most 2**search_log of them, newest first); ip is inserted too.
+    !> (The reference first collects the candidates, to prefetch them;
+    !> they are all read before ip is inserted, so the result is the same.)
+    subroutine row_find(ms, ip, iend, mls, best, best_off)
+        type(match_state), intent(inout) :: ms  !! the state
+        integer, intent(in) :: ip  !! position to match
+        integer, intent(in) :: iend  !! end of the block
+        integer, intent(in) :: mls  !! bytes hashed
+        integer, intent(out) :: best  !! length of the longest match (< 4 if none)
+        integer, intent(out) :: best_off  !! its distance
+        integer :: hbits, h, rel, tag, row_mask, head, attempts, lo, pos, cand, l, bit
+        integer(int64) :: m
+        row_mask = 2**ms%row_log - 1
+        hbits = ms%p%hash_log - ms%row_log + row_tag_bits
+        if (ms%lazy_skipping) then
+            ms%next_to_update = ip
+        else
+            call row_update(ms, ip, mls, hbits)
+        end if
+        h = hash_bytes(ms%win, ip, mls, hbits)
+        rel = shiftl(shiftr(h, row_tag_bits), ms%row_log)
+        tag = iand(h, 255)
+        head = iand(ubyte(ms%tags(rel)), row_mask)
+
+        ! Candidates: the slots whose tag matches, newest first (slot 0 is
+        ! the head, not a position).
+        m = row_match_mask(ms%tags, rel, tag, head, row_mask + 1)
+        lo = max(ms%frame_start, ip - 2**ms%p%window_log)
+        attempts = 2**min(ms%p%search_log, ms%row_log)
+        best = 3
+        best_off = 0
+        do while (m /= 0 .and. attempts > 0)
+            bit = trailz(m)
+            m = ibclr(m, bit)
+            pos = iand(head + bit, row_mask)
+            if (pos == 0) cycle
+            cand = ms%hash(rel + pos)
+            if (cand < lo) exit
+            attempts = attempts - 1
+            ! Compare the 4 bytes ending at the current best length first.
+            if (read32(ms%win, cand + best - 3) == read32(ms%win, ip + best - 3)) then
+                l = count_match(ms%win, ip, cand, iend)
+                if (l > best) then
+                    best = l
+                    best_off = ip - cand
+                    if (ip + l == iend) exit
+                end if
+            end if
+        end do
+
+        ! Insert ip (it saves a step at the next search).
+        call row_next(ms%tags, rel, row_mask, pos)
+        ms%tags(rel + pos) = byte_of(tag)
+        ms%hash(rel + pos) = ms%next_to_update
+        ms%next_to_update = ms%next_to_update + 1
+    end subroutine row_find
+
+    !> Insert the positions from next_to_update up to ip (excluded) into the
+    !> rows; after a long match, only those at its start and end.
+    subroutine row_update(ms, ip, mls, hbits)
+        type(match_state), intent(inout) :: ms  !! the state
+        integer, intent(in) :: ip  !! insert up to here
+        integer, intent(in) :: mls  !! bytes hashed
+        integer, intent(in) :: hbits  !! bits of the row hash (row and tag)
+        integer :: idx
+        idx = ms%next_to_update
+        if (ip - idx > row_skip_threshold) then
+            call row_insert(ms%win, ms%hash, ms%tags, idx, idx + row_update_first, mls, hbits, ms%row_log)
+            idx = ip - row_update_last
+        end if
+        call row_insert(ms%win, ms%hash, ms%tags, idx, ip, mls, hbits, ms%row_log)
+        ms%next_to_update = ip
+    end subroutine row_update
+
+    !> Insert the positions first..last-1 into their rows.
+    pure subroutine row_insert(win, hash, tags, first, last, mls, hbits, row_log)
+        integer(int8), intent(in), contiguous :: win(0:)  !! the window
+        integer, intent(inout), contiguous :: hash(0:)  !! the rows' positions
+        integer(int8), intent(inout), contiguous :: tags(0:)  !! the rows' tags
+        integer, intent(in) :: first  !! first position to insert
+        integer, intent(in) :: last  !! end of the positions to insert
+        integer, intent(in) :: mls  !! bytes hashed
+        integer, intent(in) :: hbits  !! bits of the row hash
+        integer, intent(in) :: row_log  !! log2 of the slots per row
+        integer :: i, h, rel, pos, row_mask
+        row_mask = 2**row_log - 1
+        do i = first, last - 1
+            h = hash_bytes(win, i, mls, hbits)
+            rel = shiftl(shiftr(h, row_tag_bits), row_log)
+            call row_next(tags, rel, row_mask, pos)
+            tags(rel + pos) = byte_of(iand(h, 255))
+            hash(rel + pos) = i
+        end do
+    end subroutine row_insert
+
+    !> Advance the head of the row at tags(rel) and return the slot to
+    !> write: slots 1..row_mask are used in turn, from the last down, so
+    !> that from the head on they go from newest to oldest.
+    pure subroutine row_next(tags, rel, row_mask, pos)
+        integer(int8), intent(inout), contiguous :: tags(0:)  !! the tag table
+        integer, intent(in) :: rel  !! first slot of the row
+        integer, intent(in) :: row_mask  !! slots per row - 1
+        integer, intent(out) :: pos  !! the slot to write
+        pos = iand(ubyte(tags(rel)) - 1, row_mask)
+        if (pos == 0) pos = row_mask
+        tags(rel) = int(pos, int8)
+    end subroutine row_next
+
+    !> Bit k set if slot (head + k) mod n of the row at tags(rel) has the
+    !> tag `tag` (n = 16, 32 or 64 slots).
+    !>
+    !> Four slots at a time without branches: after XOR with the tag, a
+    !> byte is zero where the tags match; ((x | 0x80) - 0x01) | x has the
+    !> high bit of each byte set exactly where the byte is non-zero, and a
+    !> multiplication gathers the four high bits into adjacent bits (the
+    !> reference's SWAR code, on 32-bit pieces so nothing overflows).
+    pure integer(int64) function row_match_mask(tags, rel, tag, head, n) result(m)
+        integer(int8), intent(in), contiguous :: tags(0:)  !! the tag table
+        integer, intent(in) :: rel  !! first slot of the row
+        integer, intent(in) :: tag  !! the tag looked for, 0..255
+        integer, intent(in) :: head  !! the row's head
+        integer, intent(in) :: n  !! slots in the row
+        integer(int64), parameter :: x01 = 16843009_int64       ! 0x01010101
+        integer(int64), parameter :: x80 = 2155905152_int64     ! 0x80808080
+        integer(int64), parameter :: gather = 2113665_int64     ! 0x00204081: bits 7, 15, 23, 31 to 21..24
+        integer(int64) :: splat, x, y, z, nonzero
+        integer :: i, half
+        splat = tag * x01
+        nonzero = 0
+        do i = n - 8, 0, -8
+            x = read64(tags, rel + i)
+            do half = 1, 0, -1
+                ! Bytes i + 4*half .. i + 4*half + 3: bit k of the result
+                ! is set if byte k is not zero.
+                y = ieor(iand(shiftr(x, 32 * half), m32), splat)
+                z = iand(ior(ior(y, x80) - x01, y), x80)
+                nonzero = ior(shiftl(nonzero, 4), iand(shiftr(shiftr(z, 7) * gather, 21), 15_int64))
+            end do
+        end do
+        ! Rotate the n bits right by head (with shifts: ishftc with a size
+        ! is a library call in gfortran).
+        m = not(nonzero)
+        if (n < 64) m = iand(m, shiftl(1_int64, n) - 1)
+        if (head > 0) m = ior(shiftr(m, head), shiftl(m, n - head))
+        if (n < 64) m = iand(m, shiftl(1_int64, n) - 1)
+    end function row_match_mask
+
+    !> Unsigned value of a byte.
+    elemental integer function ubyte(b)
+        integer(int8), intent(in) :: b  !! the byte
+        ubyte = iand(int(b), 255)
+    end function ubyte
+
+    !> The byte with unsigned value v (0..255).
+    elemental integer(int8) function byte_of(v)
+        integer, intent(in) :: v  !! the value
+        byte_of = int(v - shiftl(shiftr(v, 7), 8), int8)
+    end function byte_of
 
     ! ------------------------------------------------------------------------
     ! shared helpers

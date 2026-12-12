@@ -436,7 +436,11 @@ contains
         integer(int8), allocatable :: b(:)
         b = [text_bytes(1000000, 1), random_bytes(300000, 2), text_bytes(1000000, 3)]
         call round_trip(error, b, 1, 'streamed', streamed=.true.); if (allocated(error)) return
-        call round_trip(error, b, 2, 'streamed', streamed=.true.)
+        call round_trip(error, b, 2, 'streamed', streamed=.true.); if (allocated(error)) return
+        ! Levels 5 and 6 (row match finder, 2 MiB window) slide after about 4 MiB.
+        b = [b, text_bytes(2700000, 4)]
+        call round_trip(error, b, 5, 'streamed', streamed=.true.); if (allocated(error)) return
+        call round_trip(error, b, 6, 'streamed', streamed=.true.)
     end subroutine test_streamed
 
     !> Text shrinks, more at higher levels; random data grows only by its headers.
