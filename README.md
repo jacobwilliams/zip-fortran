@@ -166,6 +166,8 @@ Deflate decompression is about 8–14% faster than Python's zlib at every level.
 
 Zstandard compression runs at about half libzstd's speed at levels 1–9 and at about 80% of it at level 19. Output sizes match libzstd's to within 0.1% at levels 3–19 and are 4% smaller at level 1 (level 1: 17.16 MB vs 17.87 MB; level 3: 17.23 vs 17.22 MB; level 9: 16.66 vs 16.68 MB; level 19: 15.51 vs 15.51 MB). Decompression runs at 37% (level 1) to about half (levels 3–19) of libzstd's speed, as fast as our inflate or faster. libzstd's hand-tuned C uses SIMD, prefetching and a faster match finder for levels 5–15.
 
+Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
+
 ## Limitations
 
 - Supports the stored, deflate and Zstandard methods. Archives that use others (bzip2, LZMA, …) can be listed and modified, but those entries cannot be extracted.

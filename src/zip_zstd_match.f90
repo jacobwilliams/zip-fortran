@@ -438,8 +438,7 @@ contains
     end function hash_bytes
 
     !> Number of equal bytes at win(a:) and win(b:), stopping at `limit`
-    !> (the first position a may not reach). (zip_zstd_opt has its own copy,
-    !> so that it is inlined there: keep them in step.)
+    !> (the first position a may not reach).
     pure integer function count_match(win, a, b, limit)
         integer(int8), intent(in), contiguous :: win(0:)  !! the window
         integer, intent(in) :: a  !! current position

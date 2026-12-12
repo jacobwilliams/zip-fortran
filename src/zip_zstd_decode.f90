@@ -178,19 +178,7 @@ contains
         !> The 8 bytes at inbuf(i) as a little-endian integer.
         integer(int64) function load64(i)
             integer, intent(in) :: i  !! index of the first byte
-            integer(int8) :: b8(8)
-            integer :: k
-            if (little_endian) then
-                ! Through a fixed-size array: `transfer` of the slice itself
-                ! compiled to a memcpy call.
-                b8 = inbuf(i:i + 7)
-                load64 = transfer(b8, 0_int64)
-            else
-                load64 = 0
-                do k = 7, 0, -1
-                    load64 = ior(shiftl(load64, 8), int(ub(i + k), int64))
-                end do
-            end if
+            load64 = load_le64(inbuf, i)
         end function load64
 
         ! --------------------------------------------------------------

@@ -20,9 +20,9 @@
 !> Dictionaries and long-distance matching are not supported.
 module zip_zstd_opt
     use zip_kinds, only: int8, int64
-    use zip_kinds, only: int32
-    use zip_zstd_tables, only: zstd_block_max, max_ll, max_ml, max_of, ll_bits, ml_bits, ll_code_tab, ml_code_tab
-    use zip_zstd_match, only: match_state, seq_store, store_seq, store_last_literals, &
+    use zip_zstd_tables, only: zstd_block_max, max_ll, max_ml, max_of, ll_bits, ml_bits, ll_code, ml_code, &
+                               highbit
+    use zip_zstd_match, only: match_state, seq_store, store_seq, store_last_literals, count_match, &
                               hash_bytes, read32, strat_btopt, strat_btultra2
     implicit none
     private
@@ -39,8 +39,6 @@ module zip_zstd_opt
     integer, parameter :: litfreq_add = 2
     !> Blocks up to this size are priced with fixed statistics.
     integer, parameter :: predef_threshold = 8
-    !> True on little-endian machines, where 8 bytes can be loaded at once.
-    logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
 
     !> Initial literal-length and offset-code statistics (the reference's).
     integer, parameter :: base_ll_freq(0:max_ll) = [4, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, &
@@ -713,83 +711,5 @@ contains
         os%ml_freq(c) = os%ml_freq(c) + 1
         os%ml_sum = os%ml_sum + 1
     end subroutine update_stats
-
-    ! ------------------------------------------------------------------------
-    ! Local copies of small helpers
-    !
-    ! `highbit`, `ll_code` and `ml_code` (from zip_zstd_tables) and
-    ! `count_match` (from zip_zstd_match) run for every match candidate and
-    ! every price. gfortran does not inline a procedure from another module
-    ! unless link-time optimization is on, and the calls cost about 15% of
-    ! the time at level 19, so this module has its own copies. They must
-    ! give the same results as the originals.
-    ! ------------------------------------------------------------------------
-
-    !> Position of the highest set bit of v > 0 (highbit(1) = 0).
-    elemental integer function highbit(v)
-        integer, intent(in) :: v  !! a positive value
-        highbit = bit_size(v) - 1 - leadz(v)
-    end function highbit
-
-    !> Code of a literal length (0..131071).
-    elemental integer function ll_code(lit_length)
-        integer, intent(in) :: lit_length  !! number of literals
-        if (lit_length > 63) then
-            ll_code = highbit(lit_length) + 19
-        else
-            ll_code = ll_code_tab(lit_length)
-        end if
-    end function ll_code
-
-    !> Code of a match length, given as length - 3 (0..131071).
-    elemental integer function ml_code(ml_minus3)
-        integer, intent(in) :: ml_minus3  !! match length minus min_match
-        if (ml_minus3 > 127) then
-            ml_code = highbit(ml_minus3) + 36
-        else
-            ml_code = ml_code_tab(ml_minus3)
-        end if
-    end function ml_code
-
-    !> Length of the common prefix of win(a:) and win(b:), stopping at
-    !> `limit` (a may not read past it); win must have 8 bytes after limit.
-    pure integer function count_match(win, a, b, limit)
-        integer(int8), intent(in), contiguous :: win(0:)  !! the window
-        integer, intent(in) :: a  !! current position
-        integer, intent(in) :: b  !! earlier position (b < a)
-        integer, intent(in) :: limit  !! end of the data a may match
-        integer(int8) :: b8(8)
-        integer(int64) :: x, y
-        integer :: n, k
-        n = 0
-        do while (a + n + 8 <= limit)
-            if (little_endian) then
-                ! Through a fixed-size array: `transfer` of a slice compiles
-                ! to a memcpy call.
-                b8 = win(a + n:a + n + 7)
-                x = transfer(b8, 0_int64)
-                b8 = win(b + n:b + n + 7)
-                y = transfer(b8, 0_int64)
-                x = ieor(x, y)
-                if (x /= 0) then
-                    count_match = n + shiftr(trailz(x), 3)
-                    return
-                end if
-            else
-                do k = 0, 7
-                    if (win(a + n + k) /= win(b + n + k)) then
-                        count_match = n + k
-                        return
-                    end if
-                end do
-            end if
-            n = n + 8
-        end do
-        do while (a + n < limit)
-            if (win(a + n) /= win(b + n)) exit
-            n = n + 1
-        end do
-        count_match = n
-    end function count_match
 
 end module zip_zstd_opt

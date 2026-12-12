@@ -105,7 +105,7 @@ module zip_zstd_tables
         42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, &
         42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42]
 
-    public :: ll_code, ml_code, highbit, ll_code_tab, ml_code_tab
+    public :: ll_code, ml_code, highbit
 
 contains
 
@@ -130,8 +130,6 @@ contains
     end function ml_code
 
     !> Position of the highest set bit of v > 0 (highbit(1) = 0).
-    !> (zip_zstd_opt has its own copies of this, ll_code and ml_code, so
-    !> that they are inlined there: keep them in step.)
     elemental integer function highbit(v)
         integer, intent(in) :: v  !! a positive value
         highbit = bit_size(v) - 1 - leadz(v)
