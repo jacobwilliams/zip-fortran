@@ -8,7 +8,7 @@
 !>  * read_N: test() of that archive (inflate and CRC check, nothing written)
 !>  * extract_N: extract to OUTDIR/bench_N.out
 !>  * zwrite_N, zread_N, zextract_N: the same with method=zip_method_zstd
-!> Each is the fastest of several runs.
+!> Each is the fastest of several runs (one write at Zstandard levels 16-19).
 program bench
     use, intrinsic :: iso_fortran_env, only: int8, int64, real64, output_unit
     use zip_fortran
@@ -16,7 +16,8 @@ program bench
 
     integer, parameter :: repeats = 3
     integer, parameter :: levels(*) = [1, 6, 9]          ! deflate
-    integer, parameter :: zstd_levels(*) = [1, 3, 9, 19]  ! Zstandard
+    integer :: i
+    integer, parameter :: zstd_levels(*) = [(i, i = 1, 19)]  ! Zstandard
     character(len=:), allocatable :: outdir, file, zipname
     integer(int8), allocatable :: data(:)
     integer(int64) :: n, crc
@@ -60,7 +61,7 @@ program bench
         write(tag, '(i0)') lev
         zipname = outdir//'/bench_'//prefix//trim(tag)//'.zip'
         best = huge(1.0_real64)
-        do r = 1, merge(1, repeats, lev == 19)    ! level 19 is slow: once is enough
+        do r = 1, merge(1, repeats, lev >= 16)    ! Zstandard levels 16-19 are slow: once is enough
             t = now()
             call z%open(zipname, mode='w')
             call z%add_file(file, as='data', level=lev, method=method)

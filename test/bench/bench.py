@@ -8,8 +8,8 @@ example/bench.f90 (release build) times CRC-32, writing a one-entry archive
 at levels 1, 6 and 9, testing it (inflate + CRC) and extracting it to a file.
 The same operations are timed with Python's zlib and zipfile, and with the
 zip and unzip commands if they are installed. Every time is the best of 3.
-Zstandard archives (levels 1, 3, 9 and 19) are compared with Python's
-zipfile and compression.zstd (libzstd); level 19 is written only once.
+Zstandard archives (levels 1 to 19) are compared with Python's zipfile and
+compression.zstd (libzstd); levels 16 to 19 are written only once.
 """
 
 import pathlib
@@ -23,7 +23,8 @@ import zlib
 
 OUT = pathlib.Path("build/tmp/bench")
 LEVELS = (1, 6, 9)
-ZSTD_LEVELS = (1, 3, 9, 19)
+ZSTD_LEVELS = tuple(range(1, 20))
+SLOW_LEVEL = 16  # Zstandard levels from here on are written once
 REPEATS = 3
 
 
@@ -68,7 +69,7 @@ def python_times(corpus, data):
             with zipfile.ZipFile(arc, "w", method, compresslevel=lev) as zf:
                 zf.write(corpus, "data")
 
-        res[f"{prefix}write_{lev}"] = (best(write, 1 if lev == 19 else REPEATS), len(data), arc.stat().st_size)
+        res[f"{prefix}write_{lev}"] = (best(write, 1 if lev >= SLOW_LEVEL else REPEATS), len(data), arc.stat().st_size)
         with zipfile.ZipFile(arc) as zf:
             csize = zf.getinfo("data").compress_size
 
