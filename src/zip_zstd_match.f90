@@ -518,6 +518,12 @@ contains
     ! ------------------------------------------------------------------------
 
     !> Greedy parsing with a single hash table and a repeat-offset check.
+    !>
+    !> As the reference (since 1.5), the search runs on two adjacent
+    !> positions at once, with the next hash computed and its table entry
+    !> loaded before the current candidate is checked, so the loads of
+    !> consecutive positions overlap. Over data without matches the step
+    !> between pairs of positions grows by one every 128 bytes.
     subroutine block_fast(win, hash, p, istart, iend, fstart, ss, anchor)
         integer(int8), intent(in), contiguous :: win(0:)  !! the window
         integer, intent(inout), contiguous :: hash(0:)  !! hash table
@@ -527,71 +533,125 @@ contains
         integer, intent(in) :: fstart  !! first position of the frame
         type(seq_store), intent(inout) :: ss  !! receives the sequences
         integer, intent(out) :: anchor  !! start of the literals not yet stored
-        integer :: ip, ilimit, mls, hlog, h, cand, ml, off, start, rep1, rep2, step, wsize
+        integer, parameter :: step_incr = 2**(search_strength - 1)
+        integer :: ip0, ip1, ip2, ip3, h0, h1, idx, cur0, step, next_step, step_size
+        integer :: ilimit, mls, hlog, wsize, lo, rep1, rep2, ml, off
+        logical :: is_rep
         mls = max(4, min(p%min_match, 8))
         hlog = p%hash_log
         wsize = 2**p%window_log
-        ip = istart
-        anchor = istart
+        step_size = max(p%target_length, 1) + 1
+        ! Matches may start no lower than this (for the whole block).
+        lo = max(fstart, iend - wsize)
         ilimit = iend - 8
-        if (ip == fstart) ip = ip + 1
-        rep1 = valid_rep(ss%rep(1), ip, fstart, wsize)
-        rep2 = valid_rep(ss%rep(2), ip, fstart, wsize)
-        do while (ip < ilimit)
-            h = hash_bytes(win, ip, mls, hlog)
-            cand = hash(h)
-            hash(h) = ip
-            ! Repeat offset at ip+1 first (it costs almost nothing to code).
-            if (rep1 > 0) then
-                if (read32(win, ip + 1 - rep1) == read32(win, ip + 1)) then
-                    start = ip + 1
-                    ml = count_match(win, start + 4, start + 4 - rep1, iend) + 4
-                    off = rep1
-                    call emit()
-                    cycle
+        anchor = istart
+        ip0 = istart
+        if (ip0 == fstart) ip0 = ip0 + 1
+        rep1 = valid_rep(ss%rep(1), ip0, fstart, wsize)
+        rep2 = valid_rep(ss%rep(2), ip0, fstart, wsize)
+        is_rep = .false.
+        do
+            step = step_size
+            next_step = ip0 + step_incr
+            ip1 = ip0 + 1
+            ip2 = ip0 + step
+            ip3 = ip2 + 1
+            if (ip3 >= ilimit) return
+            h0 = hash_bytes(win, ip0, mls, hlog)
+            h1 = hash_bytes(win, ip1, mls, hlog)
+            idx = hash(h0)
+            search: do
+                ! ip0, with a repeat-offset check at ip2.
+                cur0 = ip0
+                hash(h0) = ip0
+                if (rep1 > 0) then
+                    if (read32(win, ip2) == read32(win, ip2 - rep1)) then
+                        ip0 = ip2
+                        ml = 4
+                        if (win(ip0 - 1) == win(ip0 - 1 - rep1)) then
+                            ip0 = ip0 - 1
+                            ml = 5
+                        end if
+                        off = rep1
+                        is_rep = .true.
+                        hash(h1) = ip1
+                        exit search
+                    end if
                 end if
-            end if
-            if (cand >= max(fstart, ip - wsize)) then
-                if (read32(win, cand) == read32(win, ip)) then
-                    start = ip
-                    off = ip - cand
-                    ml = count_match(win, ip + 4, cand + 4, iend) + 4
-                    call catch_up(win, anchor, fstart, off, start, ml)
-                    call emit()
-                    cycle
+                if (found4(idx, ip0)) then
+                    hash(h1) = ip1
+                    exit search
                 end if
+                ! ip1.
+                idx = hash(h1)
+                h0 = h1
+                h1 = hash_bytes(win, ip2, mls, hlog)
+                ip0 = ip1
+                ip1 = ip2
+                ip2 = ip3
+                cur0 = ip0
+                hash(h0) = ip0
+                if (found4(idx, ip0)) then
+                    ! The search resumes at ip0 + 4 or later.
+                    if (step <= 4) hash(h1) = ip1
+                    exit search
+                end if
+                ! The next pair.
+                idx = hash(h1)
+                h0 = h1
+                h1 = hash_bytes(win, ip2, mls, hlog)
+                ip0 = ip1
+                ip1 = ip2
+                ip2 = ip0 + step
+                ip3 = ip1 + step
+                if (ip2 >= next_step) then
+                    step = step + 1
+                    next_step = next_step + step_incr
+                end if
+                if (ip3 >= ilimit) return
+            end do search
+
+            if (.not. is_rep) then
+                off = ip0 - idx
+                ml = 4
+                call catch_up(win, anchor, lo, off, ip0, ml)
             end if
-            step = shiftr(ip - anchor, search_strength) + 1
-            ip = ip + step
+            is_rep = .false.
+            ml = ml + count_match(win, ip0 + ml, ip0 + ml - off, iend)
+            call store_seq(ss, win, anchor, ip0 - anchor, off, ml)
+            ip0 = ip0 + ml
+            anchor = ip0
+            rep1 = ss%rep(1)
+            rep2 = ss%rep(2)
+            if (ip0 <= ilimit) then
+                ! Fill the table with positions inside the match.
+                hash(hash_bytes(win, cur0 + 2, mls, hlog)) = cur0 + 2
+                hash(hash_bytes(win, ip0 - 2, mls, hlog)) = ip0 - 2
+                ! Matches at the second repeat offset right after.
+                do while (ip0 <= ilimit)
+                    if (rep2 > ip0 - fstart .or. rep2 > wsize) exit
+                    if (read32(win, ip0) /= read32(win, ip0 - rep2)) exit
+                    ml = count_match(win, ip0 + 4, ip0 + 4 - rep2, iend) + 4
+                    hash(hash_bytes(win, ip0, mls, hlog)) = ip0
+                    call store_seq(ss, win, anchor, 0, rep2, ml)
+                    rep1 = ss%rep(1)
+                    rep2 = ss%rep(2)
+                    ip0 = ip0 + ml
+                    anchor = ip0
+                end do
+            end if
         end do
 
     contains
 
-        !> Store the match found at `start`, then any repeat-offset matches
-        !> that follow immediately.
-        subroutine emit()
-            call store_seq(ss, win, anchor, start - anchor, off, ml)
-            rep1 = ss%rep(1)
-            rep2 = ss%rep(2)
-            ip = start + ml
-            anchor = ip
-            if (ip <= ilimit) then
-                ! Fill the table with positions inside the match.
-                hash(hash_bytes(win, start + 2, mls, hlog)) = start + 2
-                hash(hash_bytes(win, ip - 2, mls, hlog)) = ip - 2
-            end if
-            do while (ip <= ilimit)
-                if (rep2 > ip - fstart .or. rep2 > wsize) exit
-                if (read32(win, ip) /= read32(win, ip - rep2)) exit
-                ml = count_match(win, ip + 4, ip + 4 - rep2, iend) + 4
-                call store_seq(ss, win, anchor, 0, rep2, ml)
-                rep1 = ss%rep(1)
-                rep2 = ss%rep(2)
-                hash(hash_bytes(win, ip, mls, hlog)) = ip
-                ip = ip + ml
-                anchor = ip
-            end do
-        end subroutine emit
+        !> True if the candidate at `cand` is in range and its first 4
+        !> bytes equal those at `ip`.
+        logical function found4(cand, ip)
+            integer, intent(in) :: cand  !! candidate position (or -1)
+            integer, intent(in) :: ip  !! current position
+            found4 = .false.
+            if (cand >= lo) found4 = read32(win, cand) == read32(win, ip)
+        end function found4
 
     end subroutine block_fast
 
@@ -601,6 +661,10 @@ contains
 
     !> Greedy parsing that prefers 8-byte matches from a long hash table,
     !> falling back to `min_match`-byte matches from a short one.
+    !>
+    !> As the reference (since 1.5), the long hash of the next position is
+    !> computed and its entry loaded while the current one is checked.
+    !> Over data without matches the step grows by one every 256 bytes.
     subroutine block_dfast(win, hlong, hsmall, p, istart, iend, fstart, ss, anchor)
         integer(int8), intent(in), contiguous :: win(0:)  !! the window
         integer, intent(inout), contiguous :: hlong(0:)  !! long hash table (8 bytes)
@@ -611,100 +675,114 @@ contains
         integer, intent(in) :: fstart  !! first position of the frame
         type(seq_store), intent(inout) :: ss  !! receives the sequences
         integer, intent(out) :: anchor  !! start of the literals not yet stored
-        integer :: ip, ilimit, mls, hl, hs, cl, cs, ml, off, start, rep1, rep2, step, hl3, cl3, wsize, lo
+        integer, parameter :: step_incr = 2**search_strength
+        integer :: ip, ip1, hl0, hl1, hs0, il0, il1, is0, cur, step, next_step
+        integer :: ilimit, mls, hlb, hsb, wsize, lo, rep1, rep2, ml, off, l1len
+        logical :: is_rep
         mls = max(4, min(p%min_match, 8))
+        hlb = p%hash_log
+        hsb = p%chain_log
         wsize = 2**p%window_log
-        ip = istart
-        anchor = istart
+        lo = max(fstart, iend - wsize)
         ilimit = iend - 8
+        anchor = istart
+        ip = istart
         if (ip == fstart) ip = ip + 1
         rep1 = valid_rep(ss%rep(1), ip, fstart, wsize)
         rep2 = valid_rep(ss%rep(2), ip, fstart, wsize)
-        do while (ip < ilimit)
-            lo = max(fstart, ip - wsize)
-            hl = hash_bytes(win, ip, 8, p%hash_log)
-            hs = hash_bytes(win, ip, mls, p%chain_log)
-            cl = hlong(hl)
-            cs = hsmall(hs)
-            hlong(hl) = ip
-            hsmall(hs) = ip
-            if (rep1 > 0) then
-                if (read32(win, ip + 1 - rep1) == read32(win, ip + 1)) then
-                    start = ip + 1
-                    off = rep1
-                    ml = count_match(win, start + 4, start + 4 - rep1, iend) + 4
-                    call emit()
-                    cycle
+        is_rep = .false.
+        do
+            step = 1
+            next_step = ip + step_incr
+            ip1 = ip + step
+            if (ip1 > ilimit) return
+            hl0 = hash_bytes(win, ip, 8, hlb)
+            il0 = hlong(hl0)
+            search: do
+                hs0 = hash_bytes(win, ip, mls, hsb)
+                is0 = hsmall(hs0)
+                cur = ip
+                hlong(hl0) = ip
+                hsmall(hs0) = ip
+                if (rep1 > 0) then
+                    if (read32(win, ip + 1 - rep1) == read32(win, ip + 1)) then
+                        ip = ip + 1
+                        ml = count_match(win, ip + 4, ip + 4 - rep1, iend) + 4
+                        off = rep1
+                        is_rep = .true.
+                        exit search
+                    end if
                 end if
-            end if
-            if (cl >= lo) then
-                if (read64(win, cl) == read64(win, ip)) then
-                    start = ip
-                    off = ip - cl
-                    ml = count_match(win, ip + 8, cl + 8, iend) + 8
-                    call catch_up(win, anchor, fstart, off, start, ml)
-                    call emit()
-                    cycle
+                hl1 = hash_bytes(win, ip1, 8, hlb)
+                if (il0 >= lo) then
+                    if (read64(win, il0) == read64(win, ip)) then
+                        off = ip - il0
+                        ml = count_match(win, ip + 8, il0 + 8, iend) + 8
+                        exit search
+                    end if
                 end if
-            end if
-            if (cs >= lo) then
-                if (read32(win, cs) == read32(win, ip)) then
-                    ! A short match: a long one at ip+1 may be better.
-                    hl3 = hash_bytes(win, ip + 1, 8, p%hash_log)
-                    cl3 = hlong(hl3)
-                    hlong(hl3) = ip + 1
-                    start = ip
-                    off = 0
-                    if (cl3 >= lo + 1) then
-                        if (read64(win, cl3) == read64(win, ip + 1)) then
-                            start = ip + 1
-                            off = start - cl3
-                            ml = count_match(win, start + 8, cl3 + 8, iend) + 8
+                il1 = hlong(hl1)
+                if (is0 >= lo) then
+                    if (read32(win, is0) == read32(win, ip)) then
+                        ! A short match: a longer one at ip1 may be better.
+                        off = ip - is0
+                        ml = count_match(win, ip + 4, is0 + 4, iend) + 4
+                        if (il1 > lo) then
+                            if (read64(win, il1) == read64(win, ip1)) then
+                                l1len = count_match(win, ip1 + 8, il1 + 8, iend) + 8
+                                if (l1len > ml) then
+                                    ip = ip1
+                                    ml = l1len
+                                    off = ip1 - il1
+                                end if
+                            end if
                         end if
+                        exit search
                     end if
-                    if (off == 0) then
-                        off = ip - cs
-                        ml = count_match(win, ip + 4, cs + 4, iend) + 4
-                    end if
-                    call catch_up(win, anchor, fstart, off, start, ml)
-                    call emit()
-                    cycle
                 end if
+                if (ip1 >= next_step) then
+                    step = step + 1
+                    next_step = next_step + step_incr
+                end if
+                ip = ip1
+                ip1 = ip1 + step
+                hl0 = hl1
+                il0 = il1
+                if (ip1 > ilimit) return
+            end do search
+
+            if (.not. is_rep) then
+                call catch_up(win, anchor, lo, off, ip, ml)
+                ! ip1 is before the end of the match (at least 4 bytes).
+                if (step < 4) hlong(hl1) = ip1
             end if
-            step = shiftr(ip - anchor, search_strength) + 1
-            ip = ip + step
-        end do
-
-    contains
-
-        !> Store the match at `start`, fill the tables, then store any
-        !> repeat-offset matches that follow immediately.
-        subroutine emit()
-            call store_seq(ss, win, anchor, start - anchor, off, ml)
+            is_rep = .false.
+            call store_seq(ss, win, anchor, ip - anchor, off, ml)
+            ip = ip + ml
+            anchor = ip
             rep1 = ss%rep(1)
             rep2 = ss%rep(2)
-            ip = start + ml
-            anchor = ip
             if (ip <= ilimit) then
-                hlong(hash_bytes(win, start + 2, 8, p%hash_log)) = start + 2
-                hsmall(hash_bytes(win, start + 2, mls, p%chain_log)) = start + 2
-                hlong(hash_bytes(win, ip - 2, 8, p%hash_log)) = ip - 2
-                hsmall(hash_bytes(win, ip - 1, mls, p%chain_log)) = ip - 1
+                ! Fill the tables with positions inside the match.
+                hlong(hash_bytes(win, cur + 2, 8, hlb)) = cur + 2
+                hsmall(hash_bytes(win, cur + 2, mls, hsb)) = cur + 2
+                hlong(hash_bytes(win, ip - 2, 8, hlb)) = ip - 2
+                hsmall(hash_bytes(win, ip - 1, mls, hsb)) = ip - 1
+                ! Matches at the second repeat offset right after.
+                do while (ip <= ilimit)
+                    if (rep2 > ip - fstart .or. rep2 > wsize) exit
+                    if (read32(win, ip) /= read32(win, ip - rep2)) exit
+                    ml = count_match(win, ip + 4, ip + 4 - rep2, iend) + 4
+                    hsmall(hash_bytes(win, ip, mls, hsb)) = ip
+                    hlong(hash_bytes(win, ip, 8, hlb)) = ip
+                    call store_seq(ss, win, anchor, 0, rep2, ml)
+                    rep1 = ss%rep(1)
+                    rep2 = ss%rep(2)
+                    ip = ip + ml
+                    anchor = ip
+                end do
             end if
-            do while (ip <= ilimit)
-                if (rep2 > ip - fstart .or. rep2 > wsize) exit
-                if (read32(win, ip) /= read32(win, ip - rep2)) exit
-                ml = count_match(win, ip + 4, ip + 4 - rep2, iend) + 4
-                call store_seq(ss, win, anchor, 0, rep2, ml)
-                rep1 = ss%rep(1)
-                rep2 = ss%rep(2)
-                hsmall(hash_bytes(win, ip, mls, p%chain_log)) = ip
-                hlong(hash_bytes(win, ip, 8, p%hash_log)) = ip
-                ip = ip + ml
-                anchor = ip
-            end do
-        end subroutine emit
-
+        end do
     end subroutine block_dfast
 
     ! ------------------------------------------------------------------------

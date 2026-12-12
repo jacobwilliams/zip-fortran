@@ -633,9 +633,9 @@ contains
         !> and the FSE-coded bit stream.
         subroutine sequences_section(ok)
             logical, intent(out) :: ok  !! false if the block must be stored
-            integer :: nseq, i, kind, modes_at, last_ncount, bs_start
+            integer :: nseq, kind, modes_at, last_ncount, bs_start
             integer, allocatable :: codes(:, :)
-            integer :: mode(3), s_ll, s_of, s_ml, ncount_size
+            integer :: mode(3), s_ll, s_of, s_ml, ncount_size, count(0:max_ml, 3)
 
             ok = .true.
             nseq = ss%n
@@ -654,16 +654,13 @@ contains
             if (nseq == 0) return
 
             allocate(codes(nseq, 3))
-            do i = 1, nseq
-                codes(i, 1) = ll_code(ss%ll(i))
-                codes(i, 2) = highbit(ss%ofb(i))
-                codes(i, 3) = ml_code(ss%ml(i) - min_match)
-            end do
+            call seq_codes(ss%ll, ss%ml, ss%ofb, nseq, codes, count)
             modes_at = cn
             cn = cn + 1
             last_ncount = 0
             do kind = 1, 3
-                call choose_table(kind, codes(:, kind), nseq, mode(kind), ncount_size)
+                call choose_table(kind, count(:, kind), codes(1, kind), codes(nseq, kind), nseq, &
+                                  mode(kind), ncount_size)
                 if (mode(kind) == set_compressed) last_ncount = ncount_size
             end do
             ! Modes byte: literal lengths, offsets, match lengths.
@@ -685,23 +682,22 @@ contains
 
         !> Choose the table for one kind of code (1 literal lengths, 2 offsets,
         !> 3 match lengths), write its description, and set next%ct(kind).
-        subroutine choose_table(kind, codes, nseq, mode, ncount_size)
+        subroutine choose_table(kind, code_count, first_code, last_code, nseq, mode, ncount_size)
             integer, intent(in) :: kind  !! which code
-            integer, intent(in) :: codes(:)  !! the codes of all sequences
+            integer, intent(in) :: code_count(0:max_ml)  !! number of sequences with each code
+            integer, intent(in) :: first_code  !! code of the first sequence
+            integer, intent(in) :: last_code  !! code of the last sequence
             integer, intent(in) :: nseq  !! number of sequences
             integer, intent(out) :: mode  !! chosen encoding type
             integer, intent(out) :: ncount_size  !! size of a written table description (0 if none)
-            integer :: count(0:max_ml), max_code, most, i, tl, nseq1, max_log, def_log, nb
+            integer :: count(0:max_ml), max_code, most, tl, nseq1, max_log, def_log, nb
             integer :: norm(0:max_ml)
             integer(int64) :: basic_cost, repeat_cost, compressed_cost
             integer(int8) :: desc(fse_ncount_bound)
             logical :: default_ok, ok
 
             ncount_size = 0
-            count = 0
-            do i = 1, nseq
-                count(codes(i)) = count(codes(i)) + 1
-            end do
+            count = code_count
             max_code = max_ml
             do while (count(max_code) == 0)
                 max_code = max_code - 1
@@ -752,8 +748,8 @@ contains
                 ! The last sequence's code is coded by the initial state,
                 ! so it need not be counted (ZSTD_buildCTable).
                 nseq1 = nseq
-                if (count(codes(nseq)) > 1) then
-                    count(codes(nseq)) = count(codes(nseq)) - 1
+                if (count(last_code) > 1) then
+                    count(last_code) = count(last_code) - 1
                     nseq1 = nseq1 - 1
                 end if
                 tl = fse_optimal_table_log(max_log, nseq1, max_code)
@@ -773,7 +769,7 @@ contains
                 next%mode(kind) = rep_none
             case (set_rle)
                 cn = cn + 1
-                cbuf(cn) = i8(codes(1))
+                cbuf(cn) = i8(first_code)
                 next%ct(kind)%table_log = 0
                 next%mode(kind) = rep_none
             case (set_repeat)
@@ -993,28 +989,34 @@ contains
         type(fse_ctable), intent(in) :: ll_ct, of_ct, ml_ct  !! the tables
         logical, intent(in) :: coded(3)  !! false for a code sent as RLE (no state bits)
         integer, intent(inout) :: s_ll, s_of, s_ml  !! states, initialized with the last sequence's codes
-        integer, intent(in) :: codes(:, :)  !! codes(i, 1:3): literal-length, offset, match-length code
+        integer, intent(in), contiguous :: codes(:, :)  !! codes(i, 1:3): literal-length, offset, match-length code
         integer, intent(in), contiguous :: ll(:), ml(:), ofb(:)  !! the sequences
         integer, intent(in) :: nseq  !! number of sequences
         integer(int8), intent(inout), contiguous :: out(:)  !! the output
         integer, intent(inout) :: n  !! bytes in out
         type(bit_writer) :: w
-        integer :: i
+        integer :: i, llb, mlb, ofb_bits, extra
         call put_bits(w, ll(nseq), ll_bits(codes(nseq, 1)))
         call put_bits(w, ml(nseq) - min_match, ml_bits(codes(nseq, 3)))
         call flush_bits(w, out, n)
         call put_bits(w, ofb(nseq), codes(nseq, 2))
         call flush_bits(w, out, n)
         do i = nseq - 1, 1, -1
-            ! At most 8 + 9 + 9 state bits and 16 literal-length bits, then
-            ! 16 match-length bits and 31 offset bits, between flushes.
+            llb = ll_bits(codes(i, 1))
+            mlb = ml_bits(codes(i, 3))
+            ofb_bits = codes(i, 2)
+            extra = llb + mlb + ofb_bits
+            ! After a flush at most 7 bits wait; then at most 8 + 9 + 9
+            ! state bits. Usually the extra bits fit too (7 + 26 + 30 = 63)
+            ! and one flush per sequence is enough.
             if (coded(2)) call fse_encode(w, of_ct, s_of, codes(i, 2))
             if (coded(3)) call fse_encode(w, ml_ct, s_ml, codes(i, 3))
             if (coded(1)) call fse_encode(w, ll_ct, s_ll, codes(i, 1))
-            call put_bits(w, ll(i), ll_bits(codes(i, 1)))
-            call flush_bits(w, out, n)
-            call put_bits(w, ml(i) - min_match, ml_bits(codes(i, 3)))
-            call put_bits(w, ofb(i), codes(i, 2))
+            if (extra >= 31) call flush_bits(w, out, n)
+            call put_bits(w, ll(i), llb)
+            call put_bits(w, ml(i) - min_match, mlb)
+            if (extra > 56) call flush_bits(w, out, n)
+            call put_bits(w, ofb(i), ofb_bits)
             call flush_bits(w, out, n)
         end do
         if (coded(3)) call put_bits(w, s_ml, ml_ct%table_log)

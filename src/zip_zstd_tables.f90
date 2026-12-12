@@ -105,7 +105,7 @@ module zip_zstd_tables
         42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, &
         42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42]
 
-    public :: ll_code, ml_code, highbit
+    public :: ll_code, ml_code, highbit, seq_codes
 
 contains
 
@@ -134,5 +134,29 @@ contains
         integer, intent(in) :: v  !! a positive value
         highbit = bit_size(v) - 1 - leadz(v)
     end function highbit
+
+    !> The literal-length, offset and match-length codes of n sequences
+    !> (the reference's ZSTD_seqToCodes), and how often each code occurs.
+    pure subroutine seq_codes(ll, ml, ofb, n, codes, count)
+        integer, intent(in), contiguous :: ll(:)  !! literal lengths
+        integer, intent(in), contiguous :: ml(:)  !! match lengths
+        integer, intent(in), contiguous :: ofb(:)  !! offset values (1-3 repeat codes, else offset + 3)
+        integer, intent(in) :: n  !! number of sequences
+        integer, intent(out), contiguous :: codes(:, :)  !! codes(i, 1:3): literal-length, offset, match-length code
+        integer, intent(out) :: count(0:max_ml, 3)  !! number of sequences with each code, per kind
+        integer :: i, c1, c2, c3
+        count = 0
+        do i = 1, n
+            c1 = ll_code(ll(i))
+            c2 = highbit(ofb(i))
+            c3 = ml_code(ml(i) - min_match)
+            codes(i, 1) = c1
+            codes(i, 2) = c2
+            codes(i, 3) = c3
+            count(c1, 1) = count(c1, 1) + 1
+            count(c2, 2) = count(c2, 2) + 1
+            count(c3, 3) = count(c3, 3) + 1
+        end do
+    end subroutine seq_codes
 
 end module zip_zstd_tables
