@@ -129,12 +129,16 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 
 These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3. MB/s are of uncompressed data.
 
-| operation       | zip-fortran | zlib (Python) | Info-ZIP |
-|-----------------|------------:|--------------:|---------:|
-| write, level 1  |     153 MB/s |      157 MB/s |  118 MB/s |
-| write, level 6  |      55 MB/s |       35 MB/s |   33 MB/s |
-| write, level 9  |      30 MB/s |       19 MB/s |   19 MB/s |
-| read (inflate + CRC), level 6 archive | 743 MB/s | 667 MB/s | 234 MB/s |
+| operation                 | zip-fortran | zlib (Python) | Info-ZIP |
+|---------------------------|------------:|--------------:|---------:|
+| write, level 1            |    153 MB/s |      157 MB/s | 118 MB/s |
+| write, level 6            |     55 MB/s |       35 MB/s |  33 MB/s |
+| write, level 9            |     30 MB/s |       19 MB/s |  19 MB/s |
+| read, level 1 archive     |    718 MB/s |      601 MB/s | 208 MB/s |
+| read, level 6 archive     |    743 MB/s |      667 MB/s | 234 MB/s |
+| read, level 9 archive     |    738 MB/s |      662 MB/s | 233 MB/s |
+
+"Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
 Decompression is about 10–15% faster than Python's zlib at every level. Compression is about as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.94 MB vs zlib's 20.26 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
