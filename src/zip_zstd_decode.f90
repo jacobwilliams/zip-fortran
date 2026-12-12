@@ -938,7 +938,7 @@ contains
         character(len=:), allocatable, intent(out) :: msg  !! allocated on error
         integer :: i, k, b, avail, lls, ofs, mls, ll, ml, ofc, nb, lpos, d, dd, first, s
         integer(int64) :: v, ofv, off
-        integer(int8) :: b8(8)
+        integer(int8) :: b8(8), b16(16)
         logical :: over
 
         over = .false.
@@ -1038,9 +1038,9 @@ contains
                 msg = 'block output larger than the maximum block size'
                 return
             end if
-            do k = 0, ll - 1, 8
-                b8 = lits(lpos + 1 + k:lpos + 8 + k)
-                out(op + k:op + k + 7) = b8
+            do k = 0, ll - 1, 16
+                b16 = lits(lpos + 1 + k:lpos + 16 + k)
+                out(op + k:op + k + 15) = b16
             end do
             op = op + ll
             lpos = lpos + ll
@@ -1050,9 +1050,14 @@ contains
             end if
             d = int(off)
             s = op
-            if (d >= 8) then
-                ! With d >= 8 every byte read was written before, even when
-                ! the ranges overlap.
+            if (d >= 16) then
+                ! With d >= 16 (or 8, below) every byte read was written
+                ! before, even when the ranges overlap.
+                do k = 0, ml - 1, 16
+                    b16 = out(s - d + k:s - d + k + 15)
+                    out(s + k:s + k + 15) = b16
+                end do
+            else if (d >= 8) then
                 do k = 0, ml - 1, 8
                     b8 = out(s - d + k:s - d + k + 7)
                     out(s + k:s + k + 7) = b8
@@ -1083,9 +1088,9 @@ contains
             msg = 'block output larger than the maximum block size'
             return
         end if
-        do k = 0, ll - 1, 8
-            b8 = lits(lpos + 1 + k:lpos + 8 + k)
-            out(op + k:op + k + 7) = b8
+        do k = 0, ll - 1, 16
+            b16 = lits(lpos + 1 + k:lpos + 16 + k)
+            out(op + k:op + k + 15) = b16
         end do
         op = op + ll
     end subroutine execute_sequences

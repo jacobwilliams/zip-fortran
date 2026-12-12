@@ -151,25 +151,25 @@ Zstandard:
 
 | level | write, zip-fortran | write, [libzstd](https://github.com/facebook/zstd) | read, zip-fortran | read, libzstd | size, zip-fortran | size, libzstd |
 |------:|------------:|------------:|------------:|------------:|---------:|---------:|
-| 1 | 447 MB/s | 634 MB/s | 1134 MB/s | 1801 MB/s | 17.12 MB | 18.03 MB |
-| 2 | 378 MB/s | 586 MB/s | 1081 MB/s | 1729 MB/s | 17.14 MB | 17.14 MB |
-| 3 | 287 MB/s | 425 MB/s | 985 MB/s | 1737 MB/s | 17.19 MB | 17.23 MB |
-| 4 | 236 MB/s | 411 MB/s | 938 MB/s | 1580 MB/s | 17.19 MB | 17.23 MB |
-| 5 | 141 MB/s | 255 MB/s | 982 MB/s | 1463 MB/s | 17.05 MB | 17.04 MB |
-| 6 | 98 MB/s | 168 MB/s | 1019 MB/s | 1595 MB/s | 16.80 MB | 16.80 MB |
-| 7 | 84 MB/s | 139 MB/s | 1041 MB/s | 1656 MB/s | 16.70 MB | 16.70 MB |
-| 8 | 64 MB/s | 104 MB/s | 965 MB/s | 1735 MB/s | 16.69 MB | 16.69 MB |
-| 9 | 50 MB/s | 101 MB/s | 970 MB/s | 1686 MB/s | 16.69 MB | 16.68 MB |
-| 10 | 43 MB/s | 71 MB/s | 977 MB/s | 1713 MB/s | 16.56 MB | 16.56 MB |
-| 11 | 31 MB/s | 45 MB/s | 991 MB/s | 1718 MB/s | 16.46 MB | 16.46 MB |
-| 12 | 28 MB/s | 42 MB/s | 992 MB/s | 1769 MB/s | 16.45 MB | 16.45 MB |
-| 13 | 29 MB/s | 15 MB/s | 938 MB/s | 1766 MB/s | 16.64 MB | 16.38 MB |
-| 14 | 15 MB/s | 11 MB/s | 975 MB/s | 1716 MB/s | 16.53 MB | 16.24 MB |
-| 15 | 8.5 MB/s | 7.4 MB/s | 972 MB/s | 1717 MB/s | 16.43 MB | 16.17 MB |
-| 16 | 5.1 MB/s | 8.2 MB/s | 1100 MB/s | 1838 MB/s | 15.59 MB | 15.59 MB |
-| 17 | 3.9 MB/s | 4.7 MB/s | 898 MB/s | 1927 MB/s | 15.58 MB | 15.58 MB |
-| 18 | 3.3 MB/s | 4.0 MB/s | 1071 MB/s | 1877 MB/s | 15.53 MB | 15.53 MB |
-| 19 | 2.5 MB/s | 2.8 MB/s | 1066 MB/s | 1794 MB/s | 15.51 MB | 15.51 MB |
+| 1     | 447 MB/s    | 634 MB/s    | 1134 MB/s   | 1801 MB/s   | 17.12 MB | 18.03 MB |
+| 2     | 378 MB/s    | 586 MB/s    | 1081 MB/s   | 1729 MB/s   | 17.14 MB | 17.14 MB |
+| 3     | 287 MB/s    | 425 MB/s    | 985 MB/s    | 1737 MB/s   | 17.19 MB | 17.23 MB |
+| 4     | 236 MB/s    | 411 MB/s    | 938 MB/s    | 1580 MB/s   | 17.19 MB | 17.23 MB |
+| 5     | 141 MB/s    | 255 MB/s    | 982 MB/s    | 1463 MB/s   | 17.05 MB | 17.04 MB |
+| 6     | 98 MB/s     | 168 MB/s    | 1019 MB/s   | 1595 MB/s   | 16.80 MB | 16.80 MB |
+| 7     | 84 MB/s     | 139 MB/s    | 1041 MB/s   | 1656 MB/s   | 16.70 MB | 16.70 MB |
+| 8     | 64 MB/s     | 104 MB/s    | 965 MB/s    | 1735 MB/s   | 16.69 MB | 16.69 MB |
+| 9     | 50 MB/s     | 101 MB/s    | 970 MB/s    | 1686 MB/s   | 16.69 MB | 16.68 MB |
+| 10    | 43 MB/s     | 71 MB/s     | 977 MB/s    | 1713 MB/s   | 16.56 MB | 16.56 MB |
+| 11    | 31 MB/s     | 45 MB/s     | 991 MB/s    | 1718 MB/s   | 16.46 MB | 16.46 MB |
+| 12    | 28 MB/s     | 42 MB/s     | 992 MB/s    | 1769 MB/s   | 16.45 MB | 16.45 MB |
+| 13    | 29 MB/s     | 15 MB/s     | 938 MB/s    | 1766 MB/s   | 16.64 MB | 16.38 MB |
+| 14    | 15 MB/s     | 11 MB/s     | 975 MB/s    | 1716 MB/s   | 16.53 MB | 16.24 MB |
+| 15    | 8.5 MB/s    | 7.4 MB/s    | 972 MB/s    | 1717 MB/s   | 16.43 MB | 16.17 MB |
+| 16    | 5.1 MB/s    | 8.2 MB/s    | 1100 MB/s   | 1838 MB/s   | 15.59 MB | 15.59 MB |
+| 17    | 3.9 MB/s    | 4.7 MB/s    | 898 MB/s    | 1927 MB/s   | 15.58 MB | 15.58 MB |
+| 18    | 3.3 MB/s    | 4.0 MB/s    | 1071 MB/s   | 1877 MB/s   | 15.53 MB | 15.53 MB |
+| 19    | 2.5 MB/s    | 2.8 MB/s    | 1066 MB/s   | 1794 MB/s   | 15.51 MB | 15.51 MB |
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
