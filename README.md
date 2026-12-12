@@ -6,7 +6,7 @@ Read, write and modify ZIP archives in pure modern Fortran.
 - Writes new archives from files, strings, byte arrays and directory entries, at compression levels 0–9.
 - Modifies existing archives: add, remove or rename entries, or extract and remove them. Changes are committed safely, so the original file is replaced only when the new one is complete.
 - Supports ZIP64: entries and archives over 4 GiB, and more than 65,535 entries. It is used automatically when needed.
-- Includes its own deflate and inflate written in Fortran. Compressed sizes match zlib's at every level.
+- Includes its own deflate and inflate written in Fortran. Output is slightly smaller than zlib's at every level.
 - Is robust against bad input: it checks CRCs, rejects unsafe paths (`..`, absolute paths) on extraction, has optional size limits against zip bombs, and is fuzz-tested.
 - Is standard Fortran 2018 with no dependencies. The only C it touches is the C library's `rename` and `mkdir`, through `bind(C)`, because standard Fortran has no way to rename files or create directories. It is tested on Linux, macOS and Windows.
 - Ships with `zipf`, a small command-line tool.
@@ -131,12 +131,12 @@ These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV,
 
 | operation       | zip-fortran | zlib (Python) | Info-ZIP |
 |-----------------|------------:|--------------:|---------:|
-| write, level 1  |     116 MB/s |      158 MB/s |  119 MB/s |
-| write, level 6  |      32 MB/s |       34 MB/s |   33 MB/s |
-| write, level 9  |      17 MB/s |       19 MB/s |   18 MB/s |
-| read (inflate + CRC), level 6 archive | 769 MB/s | 662 MB/s | 231 MB/s |
+| write, level 1  |     153 MB/s |      157 MB/s |  118 MB/s |
+| write, level 6  |      55 MB/s |       35 MB/s |   33 MB/s |
+| write, level 9  |      30 MB/s |       19 MB/s |   19 MB/s |
+| read (inflate + CRC), level 6 archive | 743 MB/s | 667 MB/s | 234 MB/s |
 
-Decompression is about 15% faster than Python's zlib at every level. Compression takes about 1.05–1.1× zlib's time at levels 6 and 9, and about 1.3× at level 1. Compressed sizes are within 0.01% of zlib's. 
+Decompression is about 10–15% faster than Python's zlib at every level. Compression is about as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.94 MB vs zlib's 20.26 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
 ## Limitations
 

@@ -4,15 +4,17 @@
 !> window and compressed output is pushed to a `byte_sink`, so memory use is
 !> fixed whatever the size of the data.
 !>
-!> Matching follows zlib's design: 3-byte hash chains over a 32 KiB history,
-!> greedy matching for levels 1-3 and lazy matching for levels 4-9, with
-!> zlib's per-level search limits. Level 0 writes stored blocks only.
+!> Matching follows zlib's design: hash chains over a 32 KiB history, greedy
+!> matching for levels 1-3 and lazy matching for levels 4-9, with zlib's
+!> per-level search limits. Strings are hashed on 4 bytes rather than zlib's
+!> 3, which is faster and compresses slightly better. Level 0 writes stored
+!> blocks only.
 !>
 !> Symbols are collected into blocks of up to 16384; each block is written
 !> as stored, fixed-Huffman or dynamic-Huffman data, whichever is smallest.
 !> Dynamic codes are optimal Huffman codes limited to 15 bits.
 module zip_deflate
-    use zip_kinds, only: int8, int16, int32, int64
+    use zip_kinds, only: int8, int32, int64
     use zip_errors, only: zip_error, ZIP_ERR_ARGUMENT
     use zip_stream, only: byte_source, byte_sink
     use zip_bytes, only: to_int8
@@ -25,29 +27,34 @@ module zip_deflate
 
     integer, parameter :: wsize = 32768                     !! history size
     integer, parameter :: wmask = wsize - 1
+    !> The window buffer holds 8 histories: sliding (moving the last 32 KiB
+    !> down and rebasing the hash tables) then happens every 224 KiB of input
+    !> instead of every 32 KiB.
+    integer, parameter :: win_buf = 8 * wsize
+    integer, parameter :: slide_by = win_buf - wsize        !! positions drop by this much in a slide
     integer, parameter :: min_match = 3
     integer, parameter :: max_match = 258
     integer, parameter :: min_lookahead = max_match + min_match + 1
     integer, parameter :: max_dist = wsize - min_lookahead  !! farthest match considered (as zlib)
-    integer, parameter :: hash_bits = 15
+    integer, parameter :: hash_bits = 16
     integer, parameter :: hash_size = 2**hash_bits
-    integer, parameter :: hash_mask = hash_size - 1
     !> True on little-endian machines (sets which end of a loaded word is the first byte).
     logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
-    integer, parameter :: hash_shift = 5                    !! (hash_bits + min_match - 1) / min_match
     integer, parameter :: lit_bufsize = 16384               !! symbols per block
     integer, parameter :: too_far = 4096                    !! length-3 matches farther than this are not worth it
     integer, parameter :: out_size = 65536                  !! output buffer
     integer, parameter :: max_stored = 65535                !! largest stored block
 
-    !> zlib's tuning per level 1..9: reduce the search when a match of
+    !> zlib's tuning per level 1..9 (except level 1's chain, 2 instead of 4:
+    !> with the 4-byte hash it still compresses better than zlib's level 1):
+    !> reduce the search when a match of
     !> `good` is found, lazy-match only below `lazy` (levels 1-3: insert
     !> strings only for matches up to `lazy`), stop at `nice`, follow at
     !> most `chain` hash-chain links.
     integer, parameter :: cfg_good(9)  = [4, 4, 4, 4, 8, 8, 8, 32, 32]
     integer, parameter :: cfg_lazy(9)  = [4, 5, 6, 4, 16, 16, 32, 128, 258]
     integer, parameter :: cfg_nice(9)  = [8, 16, 32, 16, 32, 128, 128, 258, 258]
-    integer, parameter :: cfg_chain(9) = [4, 8, 32, 16, 32, 128, 256, 1024, 4096]
+    integer, parameter :: cfg_chain(9) = [2, 8, 32, 16, 32, 128, 256, 1024, 4096]
 
 contains
 
@@ -63,10 +70,13 @@ contains
         integer :: n_sym, out_n, bitcnt
         integer(int64) :: bitbuf
         integer :: strstart, lookahead, block_start, match_start, match_length
-        integer :: prev_length, prev_match, ins_h
+        integer :: prev_length, prev_match
         integer :: good, lazy, nice, chain
         logical :: eof, match_available
         integer :: fixed_ll(0:287), fixed_dl(0:29), fixed_lc(0:287), fixed_dc(0:29)
+        integer :: len_sym(3:258)  ! length symbol of each match length
+        integer :: dist_sym(0:511)  ! distance symbol of d-1 (0..255), then of 256 + (d-1)/128
+        integer :: k0
 
         if (level < 0 .or. level > 9) then
             call err%set(ZIP_ERR_ARGUMENT, 'compression level must be 0..9')
@@ -80,7 +90,9 @@ contains
         if (level == 0) then
             call store_all()
         else
-            allocate(win(0:2 * wsize - 1), head(0:hash_size - 1), prev(0:wsize - 1), &
+            ! 8 bytes of padding past the window: the hash reads pos+3 and is
+            ! never filled by input.
+            allocate(win(0:win_buf + 7), head(0:hash_size - 1), prev(0:wsize - 1), &
                      sym_lit(lit_bufsize), sym_dist(lit_bufsize))
             win = 0
             head = -1
@@ -96,6 +108,10 @@ contains
             fixed_dl = 5
             fixed_lc = reversed_codes(fixed_ll)
             fixed_dc = reversed_codes(fixed_dl)
+            len_sym = length_symbol([(k0, k0 = 3, 258)])
+            dist_sym(0:255) = distance_symbol([(k0, k0 = 1, 256)])
+            dist_sym(256:257) = 0
+            dist_sym(258:511) = distance_symbol([(128 * k0 + 1, k0 = 2, 255)])
 
             strstart = 0
             lookahead = 0
@@ -107,8 +123,6 @@ contains
             prev_length = min_match - 1
             match_available = .false.
             call fill_window()
-            ins_h = 0
-            if (lookahead >= 2) ins_h = iand(ieor(shiftl(u(win(0)), hash_shift), u(win(1))), hash_mask)
             if (err%ok()) then
                 if (level <= 3) then
                     call deflate_fast()
@@ -152,11 +166,11 @@ contains
         !> Write the low n bits of `value`, least significant first.
         subroutine put_bits(value, n)
             integer, intent(in) :: value  !! bits to write
-            integer, intent(in) :: n  !! number of bits (0..16)
+            integer, intent(in) :: n  !! number of bits (0..28)
             bitbuf = ior(bitbuf, shiftl(int(value, int64), bitcnt))
             bitcnt = bitcnt + n
             if (bitcnt < 32) return
-            ! Four whole bytes at a time; at most 47 bits are ever buffered.
+            ! Four whole bytes at a time; at most 31 + 28 bits are ever buffered.
             if (out_n + 4 > out_size) call flush_out()
             outbuf(out_n + 1) = to_int8(int(iand(bitbuf, 255_int64), int32))
             outbuf(out_n + 2) = to_int8(int(iand(shiftr(bitbuf, 8), 255_int64), int32))
@@ -248,8 +262,8 @@ contains
         subroutine fill_window()
             integer :: n, room
             do while (lookahead < min_lookahead .and. .not. eof)
-                if (strstart >= wsize + max_dist) call slide()
-                room = 2 * wsize - (strstart + lookahead)
+                if (strstart >= slide_by + max_dist) call slide()
+                room = win_buf - (strstart + lookahead)
                 call source%read(win(strstart + lookahead : strstart + lookahead + room - 1), n, err)
                 if (.not. err%ok()) return
                 if (n == 0) eof = .true.
@@ -263,27 +277,37 @@ contains
         subroutine slide()
             integer :: k
             do k = 0, wsize - 1
-                win(k) = win(k + wsize)
+                win(k) = win(k + slide_by)
             end do
-            match_start = match_start - wsize
-            strstart = strstart - wsize
-            block_start = block_start - wsize
+            match_start = match_start - slide_by
+            strstart = strstart - slide_by
+            block_start = block_start - slide_by
             do k = 0, hash_size - 1
-                head(k) = merge(head(k) - wsize, -1_int32, head(k) >= wsize)
+                head(k) = merge(head(k) - slide_by, -1_int32, head(k) >= slide_by)
             end do
             do k = 0, wsize - 1
-                prev(k) = merge(prev(k) - wsize, -1_int32, prev(k) >= wsize)
+                prev(k) = merge(prev(k) - slide_by, -1_int32, prev(k) >= slide_by)
             end do
         end subroutine slide
 
         !> Add the string starting at `pos` to the hash chains; return the
         !> previous head of its chain (-1 if none).
+        !>
+        !> The hash is multiplicative (Knuth's constant) over the 4 bytes at
+        !> pos, not zlib's rolling 3-byte hash: it spreads strings more evenly,
+        !> so chains hold fewer false candidates. A 3-byte match is then found
+        !> only if the 4th byte also matches. Near the end of the input the 4th
+        !> byte may be stale, which can only cost a match, never produce a wrong one.
         integer function insert_string(pos)
-            integer, intent(in) :: pos  !! window position (needs 3 valid bytes)
-            ins_h = iand(ieor(shiftl(ins_h, hash_shift), u(win(pos + 2))), hash_mask)
-            insert_string = head(ins_h)
+            integer, intent(in) :: pos  !! window position (needs 3 valid bytes; reads pos+3)
+            integer :: h
+            integer(int64) :: v
+            v = int(ior(ior(u(win(pos)), shiftl(u(win(pos + 1)), 8)), &
+                        ior(shiftl(u(win(pos + 2)), 16), shiftl(u(win(pos + 3)), 24))), int64)
+            h = int(shiftr(iand(v * 2654435761_int64, 4294967295_int64), 32 - hash_bits))
+            insert_string = head(h)
             prev(iand(pos, wmask)) = insert_string
-            head(ins_h) = pos
+            head(h) = pos
         end function insert_string
 
         !> Longest match for the string at strstart, following the chain from
@@ -301,6 +325,16 @@ contains
         ! ------------------------------------------------------------------
         ! matching strategies (as zlib's deflate_fast / deflate_slow)
         ! ------------------------------------------------------------------
+
+        !> Distance symbol (0..29) of a distance of 1..32768, from `dist_sym`.
+        integer function dsym(dist)
+            integer, intent(in) :: dist  !! the distance
+            if (dist <= 256) then
+                dsym = dist_sym(dist - 1)
+            else
+                dsym = dist_sym(256 + shiftr(dist - 1, 7))
+            end if
+        end function dsym
 
         !> Record a literal; true if the symbol buffer is now full.
         logical function tally_lit(c)
@@ -352,8 +386,6 @@ contains
                     else
                         strstart = strstart + match_length
                         match_length = 0
-                        if (lookahead >= 2) ins_h = iand(ieor(shiftl(u(win(strstart)), hash_shift), &
-                                                             u(win(strstart + 1))), hash_mask)
                     end if
                 else
                     full = tally_lit(u(win(strstart)))
@@ -443,8 +475,10 @@ contains
                 if (sym_dist(k) == 0) then
                     lf(sym_lit(k)) = lf(sym_lit(k)) + 1
                 else
-                    lf(length_symbol(sym_lit(k))) = lf(length_symbol(sym_lit(k))) + 1
-                    df(distance_symbol(sym_dist(k))) = df(distance_symbol(sym_dist(k))) + 1
+                    s = len_sym(sym_lit(k))
+                    lf(s) = lf(s) + 1
+                    s = dsym(sym_dist(k))
+                    df(s) = df(s) + 1
                 end if
             end do
             lf(256) = 1
@@ -543,12 +577,12 @@ contains
                 if (sym_dist(k) == 0) then
                     call put_bits(lc(sym_lit(k)), ll(sym_lit(k)))
                 else
-                    s = length_symbol(sym_lit(k))
-                    call put_bits(lc(s), ll(s))
-                    if (len_extra(s) > 0) call put_bits(sym_lit(k) - len_base(s), len_extra(s))
-                    d = distance_symbol(sym_dist(k))
-                    call put_bits(dc(d), dl(d))
-                    if (dist_extra(d) > 0) call put_bits(sym_dist(k) - dist_base(d), dist_extra(d))
+                    ! Each code goes out together with its extra bits (at most
+                    ! 15 + 5 and 15 + 13 bits).
+                    s = len_sym(sym_lit(k))
+                    call put_bits(ior(lc(s), shiftl(sym_lit(k) - len_base(s), ll(s))), ll(s) + len_extra(s))
+                    d = dsym(sym_dist(k))
+                    call put_bits(ior(dc(d), shiftl(sym_dist(k) - dist_base(d), dl(d))), dl(d) + dist_extra(d))
                 end if
             end do
             call put_bits(lc(256), ll(256))
@@ -571,7 +605,7 @@ contains
         integer, intent(out) :: best  !! length of the longest match found (prev_length if none longer)
         integer, intent(inout) :: match_start  !! set to the position of a longer match, if one is found
         integer :: cur, chain_len, limit, l
-        integer(int16) :: scan_ends
+        integer :: scan_ends
         integer(int64) :: x
         cur = cur_in
         chain_len = chain_in
@@ -580,11 +614,11 @@ contains
         ! Links always point backward and -1 ends a chain, so `cur > limit`
         ! is the only test needed.
         limit = max(s - max_dist, -1)
-        scan_ends = transfer(win(s + best - 1:s + best), 0_int16)
+        scan_ends = pair(s + best - 1)
         do
             if (cur <= limit) exit
             ! A longer match must agree at positions best-1 and best: test those first.
-            if (transfer(win(cur + best - 1:cur + best), 0_int16) == scan_ends) then
+            if (pair(cur + best - 1) == scan_ends) then
                 if (win(cur) == win(s) .and. win(cur + 1) == win(s + 1)) then
                     ! Compare 8 bytes at a time; the lowest differing byte ends the match.
                     l = 2
@@ -605,7 +639,7 @@ contains
                         match_start = cur
                         best = l
                         if (l >= nice_len .or. l >= max_len) exit
-                        scan_ends = transfer(win(s + best - 1:s + best), 0_int16)
+                        scan_ends = pair(s + best - 1)
                     end if
                 end if
             end if
@@ -613,6 +647,15 @@ contains
             chain_len = chain_len - 1
             if (chain_len == 0) exit
         end do
+    contains
+
+        !> The two bytes at win(k) and win(k+1) as one integer (compiles to a
+        !> 16-bit load; `transfer` of a 2-byte slice became a memcpy call).
+        pure integer function pair(k)
+            integer, intent(in) :: k  !! position of the first byte
+            pair = ior(iand(int(win(k)), 255), shiftl(iand(int(win(k + 1)), 255), 8))
+        end function pair
+
     end subroutine find_match
 
     !> Make sure at least two symbols have a nonzero frequency.

@@ -30,7 +30,7 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
 - **Phases 0 to 6 are done** (v0.1.0). The project builds and tests with `pixi run test` and `pixi run test-release`. CI runs on Linux, macOS (arm64 and Intel) and Windows. The license is BSD-3-Clause.
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
-- New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed sizes match zlib's at every level.
+- New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed output is slightly smaller than zlib's at every level.
 - Existing archives can be modified (mode `'a'`): entries can be added, removed, renamed, or extracted and removed, and the changes committed safely.
 - ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
 - The `zipf` command-line tool lists, tests, extracts, prints, creates, adds to, deletes from and renames in archives. API docs build with FORD (`pixi run -e docs docs`). The README has usage examples, and `pixi run -e py bench` measures speed against zlib and Info-ZIP.
@@ -135,7 +135,7 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations; codecs use these and know nothing about archives |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_huffman` | DEFLATE tables shared by both codecs; length-limited Huffman code construction |
-| `zip_deflate` | LZ77 with hash chains (zlib's level table, greedy or lazy matching), stored, fixed or dynamic blocks, levels 0–9 |
+| `zip_deflate` | LZ77 with hash chains (4-byte multiplicative hash, zlib's level table, greedy or lazy matching), stored, fixed or dynamic blocks, levels 0–9 |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
 | `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
@@ -295,7 +295,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 - Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes about 0.85× the time of Python's zlib, at about 710–780 MB/s. Before tuning it was 2.2×.
 - CRC-32 above 1 GB/s with table lookups at `-O3`. Measured: about 3 GB/s with slicing-by-8, and about 6 GB/s with slicing-by-16, which made reading about 8% faster. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
-- Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes 1.35×, 1.05× and 1.1× zlib's time at levels 1, 6 and 9 (116, 32 and 17 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
+- Deflate within about 10% of zlib's compressed size. Measured: 0.5–1.6% *smaller* than zlib at levels 1, 6 and 9, since the 4-byte hash. Compression runs at 153, 55 and 30 MB/s at levels 1, 6 and 9: about zlib's speed at level 1 and about 1.6× faster at levels 6 and 9. Before tuning it took 1.45–1.8× zlib's time.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
 
@@ -309,7 +309,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Test framework | test-drive, as a dev-only dependency |
 | License | BSD-3-Clause |
 | Timestamps | Current time by default, or `mtime=` supplied by the caller. No C call to read a file's modification time. |
-| Deflate design | zlib's: hash chains, zlib's per-level parameters, lazy matching from level 4, 16K-symbol blocks, each written stored, fixed or dynamic, whichever is smallest |
+| Deflate design | zlib's, except the hash: hash chains, zlib's per-level parameters (level 1 follows 2 links, not 4), lazy matching from level 4, 16K-symbol blocks, each written stored, fixed or dynamic, whichever is smallest. Strings are hashed on 4 bytes with a multiplicative hash into 65,536 heads, instead of zlib's rolling 3-byte hash. Output is valid deflate but no longer byte-identical to zlib's |
 | Incompressible entries | Stored, never larger than the input |
 | ZIP64 | Automatic, only where needed (like Info-ZIP and Python); `force_zip64` for readers or tests that want it. The ZIP64 end record is looked for where the locator says, then where it must be if data was prepended. |
 | Modifying archives | Always a full rewrite to a new file plus a safe replace, never in place, so a failure can't damage the original (Phase 5). Edits take effect in memory at once; added data is staged in a separate file. |
@@ -356,6 +356,14 @@ Lessons from implementation that aren't obvious from the code:
     - Inflate's match copy moves 8 bytes at a time (an int64 `transfer` load and store) when the distance is at least 8: about +20% read, the biggest single gain. With d >= 8 every byte read was written earlier, so overlapping ranges still work. The last chunk may write up to 7 bytes past the match, into window slots holding the oldest data, which is neither unflushed nor within reach of a match. 16 bytes per step (two int64s, for d >= 16) was slower.
     - Short distances (d < 8) use the same 8-byte chunks. The output repeats with period d, so any multiple of d is an equally valid distance once enough bytes are written. The copy goes byte by byte for up to 7 bytes, then in chunks from dd, the first multiple of d that is at least 8. On run-heavy data (40 MB of zero padding and short repeating patterns) reading went from about 1050 to about 1880 MB/s, with no change on the benchmark data. Python's zlib reads that data at about 4400 MB/s. On data like this, CRC is about 35% of our time, and zlib does it in hardware.
     - **`transfer` of an array slice can compile to a `memcpy` call.** In the short-distance copy it did, and the calls took about 20% of the time. Copying through a fixed-size local array (`integer(int8) :: b8(8)`; `b8 = win(a:a+7)`; `win(b:b+7) = b8`) compiles to one load and one store, with no `transfer`. Using the same array in the bit-buffer refill made normal data about 10% slower, so the refill keeps `transfer`. Measure each site separately.
+    - **Third round, write speed (zlib-identical output no longer required)**, each change measured alone:
+      - The 16-bit end-byte check (`transfer` of a 2-byte slice) compiled to a `memcpy` call for every chain candidate, about 22% of level-1 time. Building the value from two bytes with shifts compiles to one load: +6–17% at every level, with identical output. This was also the cause of the earlier level-1 slowdown.
+      - A 4-byte multiplicative hash (Knuth's constant, 65,536 heads) instead of zlib's rolling 3-byte hash: level 6 from 36 to 53 MB/s and level 9 from 19 to 30, and output 0.5–2% *smaller*, because chains hold fewer false candidates. Level 1 is about 2% slower. A 3-byte match is found only if the 4th byte matches too. The window has 8 bytes of padding, because the hash reads pos+3.
+      - A window buffer of 8 × 32 KiB instead of 2 × 32 KiB: sliding (copying 32 KiB and rebasing 65,536 + 32,768 table entries) happens every 224 KiB instead of every 32 KiB. +8% at level 1, +7% at level 4, +3% at level 6, identical output.
+      - Length and distance symbol tables, built once per call, instead of calls to `length_symbol`/`distance_symbol` in another module; each code goes out with its extra bits in one `put_bits` call: +2%.
+      - Level 1 follows 2 chain links instead of 4: +7% on mixed data, output 0.5% larger but still 1.6% smaller than zlib's level 1.
+      - No gain: skipping hash insertion inside level-1 matches (output 2% larger, no faster); writing `insert_string` out by hand at the call sites (within noise).
+      - Possible later: level 6 with chain 64 is +21% faster, 0.4% larger on the benchmark data, but 0.9% larger than zlib's level 6 on run-heavy data. Chain 32 is +46% faster, 0.3% larger than zlib on mixed data. Not adopted, so every level stays at least as small as zlib's.
     - SIMD: gfortran already vectorizes the simple loops (window slide, stored-block copy, table setup) with 16-byte NEON vectors. The byte-by-byte match copy couldn't be vectorized because of the possible overlap, which is why chunking it paid off. CRC folding (PMULL/PCLMUL) and Huffman decoding are out of reach or inherently serial.
     - Inflate's combined table (as in zlib): literal/length and distance codes get a second fast table, `op`, whose entries pack kind, base value, extra-bit count and code length, so a length or distance takes one lookup and one mask: +3–4%. Asking for 48 bits at the top of every symbol (enough for a whole length/distance pair) made it 7% *slower*, because the out-of-line refill then ran after almost every literal. Asking for 15 bits per symbol, and topping up to 33 only for a pair, gives the gain.
   - Didn't help:
