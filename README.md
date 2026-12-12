@@ -3,10 +3,11 @@
 Read, write and modify ZIP archives in pure modern Fortran.
 
 - Lists, tests and extracts entries to a file, a directory, a string or a byte array.
-- Writes new archives from files, strings, byte arrays and directory entries, at compression levels 0–9.
+- Writes new archives from files, strings, byte arrays and directory entries, compressed with deflate (levels 1–9) or Zstandard (levels 1–19), or stored.
 - Modifies existing archives: add, remove or rename entries, or extract and remove them. Changes are committed safely, so the original file is replaced only when the new one is complete.
 - Supports ZIP64: entries and archives over 4 GiB, and more than 65,535 entries. It is used automatically when needed.
 - Includes its own deflate and inflate written in Fortran. Output is slightly smaller than zlib's at every level.
+- Includes its own Zstandard (zstd) compressor and decompressor, also in Fortran, ported from the [reference implementation](https://github.com/facebook/zstd). Entries use ZIP method 93, which Python 3.14's `zipfile` and other zstd-aware tools read and write. Output is within about 1% of libzstd's at every level.
 - Is robust against bad input: it checks CRCs, rejects unsafe paths (`..`, absolute paths) on extraction, has optional size limits against zip bombs, and is fuzz-tested.
 - Is standard Fortran 2018 with no dependencies. The only C it touches is the C library's `rename` and `mkdir`, through `bind(C)`, because standard Fortran has no way to rename files or create directories. It is tested on Linux, macOS and Windows.
 - Ships with `zipf`, a small command-line tool.
@@ -21,8 +22,8 @@ pixi run test           # test suite, debug
 pixi run test-release   # test suite, optimized
 pixi run run -- --help  # the zipf command-line tool
 pixi run -e docs docs   # API documentation (FORD) into build/doc
-pixi run -e py interop  # check our archives with Python's zipfile; compare sizes with zlib
-pixi run -e py bench    # benchmark against zlib and Info-ZIP
+pixi run -e py interop  # check our archives with Python's zipfile; compare sizes with zlib and libzstd
+pixi run -e py bench    # benchmark against zlib, libzstd and Info-ZIP
 pixi run test-large     # also test ZIP64 with entries over 4 GiB (needs ~4.5 GB of disk)
 ```
 
@@ -79,12 +80,16 @@ call z%add_file('results.csv')                         ! stored under its own pa
 call z%add_file('/tmp/run42/log.txt', as='logs/run42.txt', level=9)
 call z%add_string('summary.txt', 'converged after 12 iterations'//new_line('a'))
 call z%add_bytes('state.bin', bytes)                   ! integer(int8) array
+call z%add_file('big.dat', method=zip_method_zstd)     ! Zstandard, level 3
+call z%add_file('archive.dat', level=19, method=zip_method_zstd)
 call z%add_dir('empty/')
 call z%set_comment('created by my_program')
 call z%close(stat=ist)                                 ! the file appears only now
 ```
 
-Level 0 stores the data uncompressed. Levels 1–9 deflate it, and the default is 6. If compression would make an entry larger, it is stored instead.
+The method is deflate unless `method=zip_method_zstd` is given. Deflate levels are 1–9 (default 6); Zstandard levels are 1–19 (default 3, as in the `zstd` tool). Level 0 stores the data uncompressed, whatever the method. If compression would make an entry larger, it is stored instead.
+
+Choosing between them (see [Performance](#performance)): Zstandard level 3 writes about four times as fast as deflate level 6, with output about the same size. Zstandard level 19 writes slowly but is 9–15% smaller than deflate level 9. zip-fortran reads Zstandard entries a little more slowly than deflated ones. Use deflate when the archive must open in older tools: Info-ZIP's `unzip` 6.00, for example, cannot extract Zstandard entries.
 
 ### Modifying
 
@@ -116,35 +121,55 @@ usage: zipf l ARCHIVE                     list entries
        zipf t ARCHIVE                     test every entry
        zipf x ARCHIVE [-d DIR] [NAME...]  extract (all, or the named entries)
        zipf p ARCHIVE NAME                print an entry to standard output
-       zipf c ARCHIVE [-0..-9] FILE...    create ARCHIVE from files
-       zipf a ARCHIVE [-0..-9] FILE...    add files to ARCHIVE
+       zipf c ARCHIVE [OPTIONS] FILE...   create ARCHIVE from files
+       zipf a ARCHIVE [OPTIONS] FILE...   add files to ARCHIVE
        zipf d ARCHIVE NAME...             delete entries
        zipf r ARCHIVE OLD NEW             rename an entry
        zipf --version
+options of c and a: -0 .. -9  deflate level (default 6, -0 stores)
+                    --zstd    use Zstandard, levels -1 .. -19 (default 3)
 ```
 
 Install it with `fpm install --profile release`, or run it with `pixi run run -- l some.zip`. It exits with status 1 on errors and status 2 on usage errors.
 
 ## Performance
 
-These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3. MB/s are of uncompressed data. zlib is version 1.3.2, used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html) and [`zlib`](https://docs.python.org/3/library/zlib.html) modules (from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
+These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3 (one run for Zstandard level 19). MB/s are of uncompressed data. zlib 1.3.2 and libzstd 1.6.0 are used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html), [`zlib`](https://docs.python.org/3/library/zlib.html) and [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html) modules (Python 3.15, from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
+
+Deflate:
 
 | operation                 | zip-fortran | [zlib](https://zlib.net) (Python) | [Info-ZIP](https://infozip.sourceforge.net) |
 |---------------------------|------------:|--------------:|---------:|
-| write, level 1            |    153 MB/s |      157 MB/s | 118 MB/s |
-| write, level 6            |     55 MB/s |       35 MB/s |  33 MB/s |
-| write, level 9            |     30 MB/s |       19 MB/s |  19 MB/s |
-| read, level 1 archive     |    718 MB/s |      601 MB/s | 208 MB/s |
-| read, level 6 archive     |    743 MB/s |      667 MB/s | 234 MB/s |
-| read, level 9 archive     |    738 MB/s |      662 MB/s | 233 MB/s |
+| write, level 1            |    154 MB/s |      155 MB/s | 101 MB/s |
+| write, level 6            |     56 MB/s |       35 MB/s |  33 MB/s |
+| write, level 9            |     31 MB/s |       20 MB/s |  18 MB/s |
+| read, level 1 archive     |    716 MB/s |      630 MB/s | 201 MB/s |
+| read, level 6 archive     |    744 MB/s |      689 MB/s | 231 MB/s |
+| read, level 9 archive     |    745 MB/s |      689 MB/s | 231 MB/s |
+
+Zstandard:
+
+| operation                 | zip-fortran | [libzstd](https://github.com/facebook/zstd) (Python) |
+|---------------------------|------------:|--------------:|
+| write, level 1            |    326 MB/s |      627 MB/s |
+| write, level 3            |    224 MB/s |      435 MB/s |
+| write, level 9            |     56 MB/s |      103 MB/s |
+| write, level 19           |    3.0 MB/s |      3.1 MB/s |
+| read, level 1 archive     |    592 MB/s |     1894 MB/s |
+| read, level 3 archive     |    616 MB/s |     1669 MB/s |
+| read, level 9 archive     |    613 MB/s |     1832 MB/s |
+| read, level 19 archive    |    674 MB/s |     1532 MB/s |
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
-Decompression is about 10–15% faster than Python's zlib at every level. Compression is about as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.94 MB vs zlib's 20.26 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
+Deflate decompression is about 8–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.91 MB vs zlib's 20.23 MB; level 6: 18.26 vs 18.40 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
+
+Zstandard compression runs at about half libzstd's speed at levels 1–9 and at the same speed at level 19. Output sizes match libzstd's one-shot compression to within 0.3% (level 1: 17.16 MB vs 17.11 MB; level 3: 17.23 vs 17.19 MB; level 9: 16.66 vs 16.68 MB; level 19: 15.50 vs 15.50 MB). Decompression runs at a third to a half of libzstd's speed, and a little slower than our inflate. libzstd's hand-tuned C uses SIMD, prefetching and a faster match finder for levels 5–15.
 
 ## Limitations
 
-- Supports only the stored and deflate methods. Archives that use others (bzip2, LZMA, zstd, …) can be listed and modified, but those entries cannot be extracted.
+- Supports the stored, deflate and Zstandard methods. Archives that use others (bzip2, LZMA, …) can be listed and modified, but those entries cannot be extracted.
+- Zstandard: levels 1–19 (not the reference's negative "fast" levels or levels 20–22), no dictionaries (ZIP files don't use them), and windows up to 128 MiB when reading (the reference's default limit). The reference also splits blocks a second way, by their sequences, at levels 16–19; without that, some binary data comes out about 1% larger at those levels.
 - No encryption: encrypted entries are reported, not extracted.
 - No multi-disk (split) archives.
 - `add_file` adds one file. There is no recursive directory walk, because standard Fortran cannot list directories.
@@ -154,3 +179,5 @@ Decompression is about 10–15% faster than Python's zlib at every level. Compre
 ## License
 
 BSD-3-Clause. See [LICENSE](LICENSE).
+
+The Zstandard code (`src/zip_zstd_*.f90`, `src/zip_fse.f90`, `src/zip_xxhash64.f90`) is ported from the [Zstandard reference implementation](https://github.com/facebook/zstd), Copyright (c) Meta Platforms, Inc. and affiliates, under its BSD license: see [LICENSE-zstd](LICENSE-zstd).

@@ -425,6 +425,7 @@ contains
             case_t('unknown_method.zip',          ZIP_OK, ZIP_ERR_UNSUPPORTED), &
             case_t('impossible_ratio.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
             case_t('bad_deflate_data.zip',        ZIP_OK, ZIP_ERR_FORMAT), &
+            case_t('zstd_impossible_ratio.zip',   ZIP_OK, ZIP_ERR_FORMAT), &
             case_t('zip64_bad_record_signature.zip', ZIP_ERR_FORMAT,  0), &
             case_t('zip64_bad_record_size.zip',   ZIP_ERR_FORMAT,      0), &
             case_t('zip64_multi_disk.zip',        ZIP_ERR_UNSUPPORTED, 0), &

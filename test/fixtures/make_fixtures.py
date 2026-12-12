@@ -3,7 +3,8 @@
 Usage:  pixi run -e py fixtures      (or: python make_fixtures.py OUTDIR)
 
 Valid archives are written with Python's zipfile module, which is the
-interoperability reference. Malformed archives are made by patching bytes of a
+interoperability reference; Zstandard frames come from libzstd through
+Python's compression.zstd (Python 3.14 or later). Malformed archives are made by patching bytes of a
 valid one, so each exercises one specific check.
 
 The output is deterministic (fixed timestamps, attributes and creator OS) and
@@ -18,6 +19,8 @@ import struct
 import sys
 import zipfile
 from pathlib import Path
+
+from compression import zstd  # Python 3.14+: libzstd, the Zstandard reference
 
 DATE_TIME = (2024, 1, 2, 3, 4, 6)  # DOS time has 2-second resolution
 
@@ -211,6 +214,57 @@ def main(outdir):
         ("stream.txt:hidden", HELLO),             # NTFS alternate data stream
         ("ctrl\x01.txt", HELLO),
     ], zipfile.ZIP_STORED))
+
+    # --- Zstandard -------------------------------------------------------------
+    zs = out / "zstd"
+    zs.mkdir(exist_ok=True)
+    P = zstd.CompressionParameter
+
+    def frame(data, level, checksum=True, content_size=True, **params):
+        opts = {P.checksum_flag: int(checksum), P.content_size_flag: int(content_size)}
+        opts.update({getattr(P, k): v for k, v in params.items()})
+        return zstd.compress(data, options={P.compression_level: level, **opts})
+
+    # Method 93 entries as Python writes them (streamed: no content size).
+    save(out / "zstd.zip", build([
+        ("short.txt", SHORT, b"", 3),
+        ("text_level1.txt", TEXT[:40_000], b"", 1),
+        ("text_level19.txt", TEXT, b"", 19),
+        ("random.bin", RANDOM[:5_000], b"", 3),
+        ("repeat.bin", REPEAT, b"", 19),
+        ("big.bin", BIG, b"", 7),
+        ("empty.bin", b"", b"", 3),
+    ], zipfile.ZIP_ZSTANDARD))
+    # Small archive: the base for Zstandard fuzzing.
+    save(out / "small_zstd.zip", build([
+        ("a.txt", pseudo_text(60, 7), b"", 19),
+        ("b.txt", SHORT, b"", 3),
+    ], zipfile.ZIP_ZSTANDARD))
+    # Raw frames. With a checksum the decoder verifies the content itself;
+    # the others decode to data test/fixture_data.f90 can rebuild.
+    save(zs / "text_level1.zst", frame(TEXT, 1))                   # 2 blocks, fast strategy
+    save(zs / "text_level19.zst", frame(TEXT, 19))                 # optimal parser, repeat tables
+    save(zs / "text_window10.zst", frame(TEXT[:30_000], 9, window_log=10))   # smallest window
+    save(zs / "random.zst", frame(RANDOM[:20_000], 3))             # raw blocks
+    save(zs / "repeat.zst", frame(REPEAT, 19))                     # RLE blocks
+    save(zs / "big_no_size.zst", frame(BIG, 5, checksum=False, content_size=False))
+    skippable = struct.pack("<II", 0x184D2A5E, 5) + b"skip!"
+    save(zs / "multi.zst", frame(HELLO, 3) + skippable + frame(BINARY, 19, checksum=False) + frame(b"", 3))
+    tl1 = frame(TEXT[:3_000], 1)                                   # small base for the damaged frames
+    save(bad / "zstd_bad_checksum.zst", tl1[:-1] + bytes([tl1[-1] ^ 1]))
+    save(bad / "zstd_truncated.zst", tl1[: len(tl1) // 2])
+    save(bad / "zstd_bad_magic.zst", b"\x29" + tl1[1:])
+    save(bad / "zstd_reserved_bit.zst", tl1[:4] + bytes([tl1[4] | 0x08]) + tl1[5:])
+    with_dict = bytearray(frame(HELLO, 3, content_size=False))
+    with_dict[4] |= 0x01                       # dictionary ID flag: 1 byte, after the window descriptor
+    save(bad / "zstd_dictionary.zst", bytes(with_dict[:6]) + b"\x07" + bytes(with_dict[6:]))
+    # Window descriptor of 2**31 bytes (exponent 21 + 10), with no content size.
+    save(bad / "zstd_huge_window.zst", struct.pack("<IBB", 0xFD2FB528, 0x00, 21 << 3) + b"\x01\x00\x00")
+    # Zstandard entry declaring a size no frame can reach from its data.
+    zsmall = build([("b.txt", SHORT)], zipfile.ZIP_ZSTANDARD)
+    zc = cd_offset(zsmall)
+    save(bad / "zstd_impossible_ratio.zip",
+         patch(patch(zsmall, zc + 24, "<I", 0x7FFFFFF0), 22, "<I", 0x7FFFFFF0))
 
     # --- malformed archives ---------------------------------------------------
     # Built from a small archive so the committed files stay tiny.

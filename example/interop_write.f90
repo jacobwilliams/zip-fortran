@@ -7,12 +7,15 @@
 !>
 !> Creates OUTDIR/level0.zip .. OUTDIR/level9.zip, each holding every FILE
 !> (named by its path) plus a directory, an empty file, a non-ASCII name
-!> and an archive comment; OUTDIR/zip64.zip, the same at level 6 with
-!> ZIP64 records forced; and OUTDIR/many.zip, with 70000 small entries.
+!> and an archive comment; OUTDIR/zstd1.zip, zstd3.zip, zstd9.zip and
+!> zstd19.zip, the same compressed with Zstandard at those levels;
+!> OUTDIR/zip64.zip, the same at deflate level 6 with ZIP64 records
+!> forced; and OUTDIR/many.zip, with 70000 small entries.
 !>
-!> With --large, creates only OUTDIR/large.zip: a stored and a deflated
-!> entry of 4 GiB + 12345 bytes (zeros ending in 'x') and a small entry
-!> after them, so sizes and offsets need ZIP64. Needs about 4.5 GB of disk.
+!> With --large, creates only OUTDIR/large.zip: a stored, a deflated and a
+!> Zstandard entry of 4 GiB + 12345 bytes (zeros ending in 'x') and a small
+!> entry after them, so sizes and offsets need ZIP64. Needs about 4.5 GB of
+!> disk.
 !>
 !> With --modify, edits ARCHIVE in place (mode 'a'): removes remove_me.txt,
 !> renames rename_me.txt to renamed/done.txt, extracts and removes
@@ -24,8 +27,9 @@ program interop_write
 
     type(zip_archive) :: z
     character(len=:), allocatable :: outdir, errmsg
-    integer :: level, lev, i, ist
+    integer :: level, i, ist
     character(len=16) :: zipname
+    integer, parameter :: zstd_levels(4) = [1, 3, 9, 19]
 
     if (command_argument_count() < 1) then
         write(*, '(a)') 'usage: interop_write OUTDIR FILE... | interop_write --large OUTDIR'
@@ -41,33 +45,15 @@ program interop_write
     end if
     outdir = argument(1)
 
-    do level = 0, 10
-        ! level 10 = the level 6 archive again, with ZIP64 forced
-        lev = merge(6, level, level == 10)
-        if (level == 10) then
-            call z%open(outdir//'/zip64.zip', mode='w', force_zip64=.true., stat=ist, errmsg=errmsg)
-        else
-            write(zipname, '(a,i0,a)') 'level', level, '.zip'
-            call z%open(outdir//'/'//trim(zipname), mode='w', stat=ist, errmsg=errmsg)
-        end if
-        call check('open')
-        do i = 2, command_argument_count()
-            call z%add_file(argument(i), level=lev, stat=ist, errmsg=errmsg)
-            call check('add_file '//argument(i))
-        end do
-        call z%add_dir('extras', stat=ist, errmsg=errmsg)
-        call check('add_dir')
-        call z%add_string('extras/empty.txt', '', level=lev, stat=ist, errmsg=errmsg)
-        call check('add_string empty')
-        ! "naïve café.txt" in UTF-8
-        call z%add_string('extras/na'//char(195)//char(175)//'ve caf'//char(195)//char(169)//'.txt', &
-                          'unicode name'//achar(10), level=lev, stat=ist, errmsg=errmsg)
-        call check('add_string utf8')
-        call z%set_comment('zip-fortran interop, level '//achar(48 + lev), stat=ist, errmsg=errmsg)
-        call check('set_comment')
-        call z%close(stat=ist, errmsg=errmsg)
-        call check('close')
+    do level = 0, 9
+        write(zipname, '(a,i0,a)') 'level', level, '.zip'
+        call write_set(trim(zipname), level, zip_method_deflated, .false., 'level')
     end do
+    do i = 1, size(zstd_levels)
+        write(zipname, '(a,i0,a)') 'zstd', zstd_levels(i), '.zip'
+        call write_set(trim(zipname), zstd_levels(i), zip_method_zstd, .false., 'zstd level')
+    end do
+    call write_set('zip64.zip', 6, zip_method_deflated, .true., 'level')
 
     call z%open(outdir//'/many.zip', mode='w', stat=ist, errmsg=errmsg)
     call check('open many')
@@ -80,6 +66,37 @@ program interop_write
     call check('close many')
 
 contains
+
+    !> Write OUTDIR/NAME: every FILE, a directory, an empty file and a
+    !> non-ASCII name, with the comment 'zip-fortran interop, LABEL LEVEL'.
+    subroutine write_set(name, lev, method, force64, label)
+        character(len=*), intent(in) :: name  !! archive file name
+        integer, intent(in) :: lev  !! compression level
+        integer, intent(in) :: method  !! compression method
+        logical, intent(in) :: force64  !! force ZIP64 records
+        character(len=*), intent(in) :: label  !! comment text before the level
+        character(len=8) :: num
+        integer :: k
+        call z%open(outdir//'/'//name, mode='w', force_zip64=force64, stat=ist, errmsg=errmsg)
+        call check('open '//name)
+        do k = 2, command_argument_count()
+            call z%add_file(argument(k), level=lev, method=method, stat=ist, errmsg=errmsg)
+            call check('add_file '//argument(k))
+        end do
+        call z%add_dir('extras', stat=ist, errmsg=errmsg)
+        call check('add_dir')
+        call z%add_string('extras/empty.txt', '', level=lev, method=method, stat=ist, errmsg=errmsg)
+        call check('add_string empty')
+        ! "naïve café.txt" in UTF-8
+        call z%add_string('extras/na'//char(195)//char(175)//'ve caf'//char(195)//char(169)//'.txt', &
+                          'unicode name'//achar(10), level=lev, method=method, stat=ist, errmsg=errmsg)
+        call check('add_string utf8')
+        write(num, '(i0)') lev
+        call z%set_comment('zip-fortran interop, '//label//' '//trim(num), stat=ist, errmsg=errmsg)
+        call check('set_comment')
+        call z%close(stat=ist, errmsg=errmsg)
+        call check('close '//name)
+    end subroutine write_set
 
     !> Edit an archive written by another tool (see the program description).
     subroutine modify(path)
@@ -117,6 +134,8 @@ contains
         call check('add stored')
         call z%add_file(src, as='deflated.bin', level=1, stat=ist, errmsg=errmsg)
         call check('add deflated')
+        call z%add_file(src, as='zstd.bin', level=1, method=zip_method_zstd, stat=ist, errmsg=errmsg)
+        call check('add zstd')
         call z%add_string('after.txt', 'after'//achar(10), stat=ist, errmsg=errmsg)
         call check('add after')
         call z%close(stat=ist, errmsg=errmsg)

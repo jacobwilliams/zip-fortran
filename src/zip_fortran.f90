@@ -2,7 +2,7 @@
 !>
 !> This is the public module. Users should only need `use zip_fortran`.
 module zip_fortran
-    use zip_kinds, only: zip_method_stored, zip_method_deflated
+    use zip_kinds, only: zip_method_stored, zip_method_deflated, zip_method_zstd
     use zip_errors, only: zip_error, zip_error_name, &
                           ZIP_OK, ZIP_ERR_IO, ZIP_ERR_NOT_ZIP, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, &
                           ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT, ZIP_ERR_UNSAFE_PATH
@@ -17,7 +17,7 @@ module zip_fortran
     ! types
     public :: zip_archive, zip_entry, zip_datetime, zip_error
     ! compression methods
-    public :: zip_method_stored, zip_method_deflated
+    public :: zip_method_stored, zip_method_deflated, zip_method_zstd
     ! error codes
     public :: ZIP_OK, ZIP_ERR_IO, ZIP_ERR_NOT_ZIP, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, &
               ZIP_ERR_CRC, ZIP_ERR_NOT_FOUND, ZIP_ERR_ARGUMENT, ZIP_ERR_LIMIT, ZIP_ERR_UNSAFE_PATH

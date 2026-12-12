@@ -21,6 +21,9 @@ contains
             new_unittest('round-trip', test_round_trip), &
             new_unittest('all-levels', test_all_levels), &
             new_unittest('store-fallback', test_store_fallback), &
+            new_unittest('zstd-levels', test_zstd_levels), &
+            new_unittest('zstd-store-fallback', test_zstd_store_fallback), &
+            new_unittest('method-errors', test_method_errors), &
             new_unittest('no-trailing-bytes', test_no_trailing_bytes), &
             new_unittest('empty-archive', test_empty_archive), &
             new_unittest('many-entries', test_many_entries), &
@@ -218,6 +221,110 @@ contains
         call check(error, ist, ZIP_OK, 'test()'); if (allocated(error)) return
         call z%close()
     end subroutine test_store_fallback
+
+    !> Zstandard entries at levels 0 (stored) to 19 read back, as does a
+    !> deflated entry next to them.
+    subroutine test_zstd_levels(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer, parameter :: levels(6) = [0, 1, 3, 9, 16, 19]
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        character(len=:), allocatable :: text, s
+        character(len=3) :: name
+        integer(int64) :: size1, size19
+        integer :: k, ist, i
+
+        call setup()
+        text = ''
+        do i = 1, 3000
+            text = text//'line '//achar(48 + mod(i * 7, 10))//' of a fairly repetitive text file '// &
+                   achar(65 + mod(i, 26))//achar(10)
+        end do
+        call z%open(scratch('w_zstd.zip'), mode='w')
+        do k = 1, size(levels)
+            write(name, '(a,i0)') 'Z', levels(k)
+            call z%add_string(name, text, level=levels(k), method=zip_method_zstd, stat=ist)
+            call check(error, ist, ZIP_OK, 'add '//name); if (allocated(error)) return
+        end do
+        call z%add_string('default', text, method=zip_method_zstd, stat=ist)
+        call check(error, ist, ZIP_OK, 'add default level'); if (allocated(error)) return
+        call z%add_string('deflated', text, stat=ist)
+        call check(error, ist, ZIP_OK, 'add deflated'); if (allocated(error)) return
+        call z%add_bytes('big.bin', big_data(), level=19, method=zip_method_zstd, stat=ist)
+        call check(error, ist, ZIP_OK, 'add big.bin'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+
+        call z%open(scratch('w_zstd.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'reopen'); if (allocated(error)) return
+        do k = 1, size(levels) + 1   ! the levels, then the default level
+            call z%get_entry(k, e)
+            if (k == 1) then
+                call check(error, e%method, zip_method_stored, 'level 0 stores'); if (allocated(error)) return
+            else
+                call check(error, e%method, zip_method_zstd, e%name//' is zstd'); if (allocated(error)) return
+            end if
+            if (e%name == 'Z1') size1 = e%compressed_size
+            if (e%name == 'Z19') size19 = e%compressed_size
+            call z%extract(k, to_string=s, stat=ist)
+            call check(error, ist, ZIP_OK, 'extract '//e%name); if (allocated(error)) return
+            call check(error, s == text .and. len(s) == len(text), e%name//' contents'); if (allocated(error)) return
+        end do
+        call check(error, size19 < size1, 'level 19 smaller than level 1'); if (allocated(error)) return
+        call z%get_entry(size(levels) + 2, e)
+        call check(error, e%method, zip_method_deflated, 'method defaults to deflate'); if (allocated(error)) return
+        call z%get_entry(z%find('big.bin'), e)
+        call check(error, e%method, zip_method_zstd, 'big.bin is zstd'); if (allocated(error)) return
+        call check(error, e%compressed_size < 1000_int64, 'big.bin (period 251) compresses well')
+        if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test()'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_zstd_levels
+
+    !> Incompressible data given to Zstandard is stored.
+    subroutine test_zstd_store_fallback(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        integer(int8), allocatable :: b(:)
+        integer :: ist
+        call setup()
+        call z%open(scratch('w_zstd_noise.zip'), mode='w')
+        call z%add_bytes('noise.bin', noise(300000), level=19, method=zip_method_zstd, stat=ist)
+        call check(error, ist, ZIP_OK, 'add noise'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+        call z%open(scratch('w_zstd_noise.zip'), stat=ist)
+        call check(error, ist, ZIP_OK, 'reopen'); if (allocated(error)) return
+        call z%get_entry(1, e)
+        call check(error, e%method, zip_method_stored, 'noise stored'); if (allocated(error)) return
+        call z%extract(1, to_bytes=b, stat=ist)
+        call check(error, ist, ZIP_OK, 'extract'); if (allocated(error)) return
+        call check(error, all(b == noise(300000)), 'contents'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_zstd_store_fallback
+
+    !> Levels outside a method's range, and methods that cannot be written.
+    subroutine test_method_errors(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        integer :: ist
+        call setup()
+        call z%open(scratch('w_method_errors.zip'), mode='w')
+        call z%add_string('a', 'x', level=20, method=zip_method_zstd, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'zstd level 20'); if (allocated(error)) return
+        call z%add_string('a', 'x', level=10, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'deflate level 10'); if (allocated(error)) return
+        call z%add_string('a', 'x', level=-1, method=zip_method_zstd, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'zstd level -1'); if (allocated(error)) return
+        call z%add_string('a', 'x', method=12, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'method 12 (bzip2)'); if (allocated(error)) return
+        call z%add_string('a', 'x', level=9, method=zip_method_stored, stat=ist)
+        call check(error, ist, ZIP_OK, 'stored ignores the level'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close')
+    end subroutine test_method_errors
 
     !> When the last entry falls back to stored, the abandoned deflate output
     !> reached past the end of the finished archive; it must not remain.

@@ -29,6 +29,7 @@ module zip_kinds
     ! --- compression methods -----------------------------------------------
     integer, parameter, public :: zip_method_stored   = 0
     integer, parameter, public :: zip_method_deflated = 8
+    integer, parameter, public :: zip_method_zstd     = 93  !! Zstandard (APPNOTE 6.3.8)
 
     ! --- general-purpose flag bits -------------------------------------------
     integer, parameter, public :: flag_encrypted         = 0

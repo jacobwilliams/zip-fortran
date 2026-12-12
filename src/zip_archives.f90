@@ -1,11 +1,13 @@
 !> The `zip_archive` type: open an archive, list it, and extract entries.
 !>
-!> Reading: stored (method 0) and deflated (method 8) entries.
+!> Reading: stored (method 0), deflated (method 8) and Zstandard (method
+!> 93) entries.
 !> Writing: mode 'w' creates a new archive. Entries are written to a
 !> temporary file, which replaces the target only when `close` succeeds;
 !> each entry's local header is written after its data, with the CRC and
-!> sizes filled in (no data descriptors). Entries that deflate does not
-!> shrink are stored.
+!> sizes filled in (no data descriptors). Entries are deflated (levels
+!> 1-9, the default) or compressed with Zstandard (`method=zip_method_zstd`,
+!> levels 1-19); entries that compression does not shrink are stored.
 !>
 !> Modifying: mode 'a' opens an existing archive for reading and editing.
 !> Entries can be added, removed, renamed, or extracted and removed. Edits
@@ -26,7 +28,8 @@
 !>    (this defeats "overlapping file" zip bombs);
 !>  * output must match the declared size and CRC exactly, and stops as soon
 !>    as it exceeds the declared size; a declared size larger than deflate
-!>    could possibly produce from the compressed size is rejected up front;
+!>    or Zstandard could possibly produce from the compressed size is
+!>    rejected up front;
 !>  * optional limits on entry size and total extracted size (`set_limits`);
 !>  * memory buffers grow with the real output, not the declared size;
 !>  * names are checked before anything is written to a directory (zip slip);
@@ -40,6 +43,8 @@ module zip_archives
     use zip_stream, only: byte_source, byte_sink, file_source, memory_source, memory_sink
     use zip_deflate, only: deflate
     use zip_inflate, only: inflate
+    use zip_zstd_encode, only: zstd_compress
+    use zip_zstd_decode, only: zstd_decompress
     use zip_format, only: zip_datetime, eocd_record, central_record, dos_to_datetime, datetime_to_dos, &
                           find_eocd, parse_central_directory, read_local_header, &
                           local_header_bytes, central_header_bytes, eocd_bytes, zip64_end_bytes, &
@@ -145,14 +150,20 @@ module zip_archives
 
     !> Largest expansion deflate can achieve: a 258-byte match in 2 bits.
     integer(int64), parameter :: max_deflate_ratio = 1032
+    !> Largest expansion Zstandard can achieve: a 128 KiB RLE block in 4 bytes.
+    integer(int64), parameter :: max_zstd_ratio = 32768
 
     !> "Version made by": Unix (3), specification 2.0, so external attributes are Unix permissions.
     integer, parameter :: version_made_by = 3 * 256 + 20
     integer(int64), parameter :: file_attr = int(o'100644', int64) * 65536     !! regular file, rw-r--r--
     integer(int64), parameter :: dir_attr = int(o'40755', int64) * 65536 + 16  !! directory, rwxr-xr-x, DOS dir bit
-    integer, parameter :: default_level = 6    !! compression level when none is given
+    integer, parameter :: default_level = 6       !! deflate level when none is given
+    integer, parameter :: default_zstd_level = 3  !! Zstandard level when none is given
+    integer, parameter :: max_zstd_level = 19     !! strongest Zstandard level
+    integer, parameter :: zstd_version_needed = 63  !! "version needed" of Zstandard entries (as Python writes)
     !> Inputs within 4 MiB of 4 GiB get ZIP64 local headers: deflate output can
-    !> exceed its input by 5 bytes per block of at least 16384 bytes (under 0.1%).
+    !> exceed its input by 5 bytes per block of at least 16384 bytes (under 0.1%),
+    !> Zstandard output by 3 bytes per 128 KiB block and an 18-byte frame header.
     integer(int64), parameter :: zip64_threshold = max_u32 - 4194304_int64
 
 contains
@@ -646,6 +657,11 @@ contains
                     call self%err%set(ZIP_ERR_FORMAT, 'declared size of "'//r%name//'" is impossible for its compressed size')
                     return
                 end if
+            case (zip_method_zstd)
+                if (r%usize > max_zstd_ratio * r%csize) then
+                    call self%err%set(ZIP_ERR_FORMAT, 'declared size of "'//r%name//'" is impossible for its compressed size')
+                    return
+                end if
             case default
                 call self%err%set(ZIP_ERR_UNSUPPORTED, 'compression method '//itoa(r%method)//' of "'//r%name//'"')
                 return
@@ -709,6 +725,8 @@ contains
                 end do
             case (zip_method_deflated)
                 call inflate(src, sink, self%err)
+            case (zip_method_zstd)
+                call zstd_decompress(src, sink, self%err)
             end select
             if (.not. self%err%ok()) then
                 self%err%message = self%err%message//' (in "'//r%name//'")'
@@ -779,11 +797,12 @@ contains
     !> otherwise `path` without any drive letter or leading separators.
     !> The modification time defaults to now (standard Fortran cannot read
     !> a file's timestamp).
-    subroutine za_add_file(self, path, as, level, mtime, stat, errmsg)
+    subroutine za_add_file(self, path, as, level, method, mtime, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'
         character(len=*), intent(in) :: path  !! file to add
         character(len=*), intent(in), optional :: as  !! name to give it in the archive
-        integer, intent(in), optional :: level  !! 0 (store) .. 9 (smallest); default 6
+        integer, intent(in), optional :: level  !! 0 (store), 1 (fastest) .. 9 (deflate) or 19 (Zstandard); default 6 or 3
+        integer, intent(in), optional :: method  !! zip_method_deflated (default) or zip_method_zstd
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record (default now)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
@@ -811,7 +830,7 @@ contains
                     inquire(unit=fs%unit, size=fs%file_size)
                     fs%remaining = max(fs%file_size, 0_int64)
                     src%inner = fs
-                    call write_entry(self, name, src, fs%remaining, level, mtime)
+                    call write_entry(self, name, src, fs%remaining, level, method, mtime)
                     close(fs%unit, iostat=ios)
                 end if
             end if
@@ -820,28 +839,30 @@ contains
     end subroutine za_add_file
 
     !> Add an entry whose contents are the characters of `str`.
-    subroutine za_add_string(self, name, str, level, mtime, stat, errmsg)
+    subroutine za_add_string(self, name, str, level, method, mtime, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'
         character(len=*), intent(in) :: name  !! entry name ('/'-separated, UTF-8)
         character(len=*), intent(in) :: str  !! the contents
-        integer, intent(in), optional :: level  !! 0 (store) .. 9 (smallest); default 6
+        integer, intent(in), optional :: level  !! 0 (store), 1 (fastest) .. 9 (deflate) or 19 (Zstandard); default 6 or 3
+        integer, intent(in), optional :: method  !! zip_method_deflated (default) or zip_method_zstd
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record (default now)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
-        call add_memory(self, name, string_to_bytes(str), level, mtime)
+        call add_memory(self, name, string_to_bytes(str), level, method, mtime)
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_add_string
 
     !> Add an entry whose contents are `bytes`.
-    subroutine za_add_bytes(self, name, bytes, level, mtime, stat, errmsg)
+    subroutine za_add_bytes(self, name, bytes, level, method, mtime, stat, errmsg)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'
         character(len=*), intent(in) :: name  !! entry name ('/'-separated, UTF-8)
         integer(int8), intent(in) :: bytes(:)  !! the contents
-        integer, intent(in), optional :: level  !! 0 (store) .. 9 (smallest); default 6
+        integer, intent(in), optional :: level  !! 0 (store), 1 (fastest) .. 9 (deflate) or 19 (Zstandard); default 6 or 3
+        integer, intent(in), optional :: method  !! zip_method_deflated (default) or zip_method_zstd
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record (default now)
         integer, intent(out), optional :: stat  !! ZIP_OK on success, otherwise a ZIP_ERR_* code
         character(len=:), allocatable, intent(out), optional :: errmsg  !! description of the error (allocated only on failure)
-        call add_memory(self, name, bytes, level, mtime)
+        call add_memory(self, name, bytes, level, method, mtime)
         call zip_error_report(self%err, stat, errmsg)
     end subroutine za_add_bytes
 
@@ -895,11 +916,12 @@ contains
     end subroutine za_set_comment
 
     !> Shared part of add_string and add_bytes.
-    subroutine add_memory(self, name, bytes, level, mtime)
+    subroutine add_memory(self, name, bytes, level, method, mtime)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
         character(len=*), intent(in) :: name  !! entry name as given by the caller
         integer(int8), intent(in) :: bytes(:)  !! the contents
         integer, intent(in), optional :: level  !! compression level
+        integer, intent(in), optional :: method  !! compression method
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record
         type(counting_source) :: src
         character(len=:), allocatable :: full
@@ -908,35 +930,54 @@ contains
         call entry_name(self, name, .false., full)
         if (.not. self%err%ok()) return
         src%inner = memory_source(data=bytes)
-        call write_entry(self, full, src, size(bytes, kind=int64), level, mtime)
+        call write_entry(self, full, src, size(bytes, kind=int64), level, method, mtime)
     end subroutine add_memory
 
     !> Write one file entry: data first (compressed, or stored if that is
     !> not smaller), then its local header in front of it.
     !>
     !> The header's size must be fixed before the data is written, so whether
-    !> it carries ZIP64 sizes is decided from the input size: deflate output
-    !> is never more than 0.1% larger than its input, and a larger result is
-    !> replaced by the stored data.
-    subroutine write_entry(self, name, src, known_size, level, mtime)
+    !> it carries ZIP64 sizes is decided from the input size: compressed
+    !> output is never more than 0.1% larger than its input, and a larger
+    !> result is replaced by the stored data.
+    subroutine write_entry(self, name, src, known_size, level, method, mtime)
         class(zip_archive), intent(inout) :: self  !! an archive open in mode 'w'; its error is set on failure
         character(len=*), intent(in) :: name  !! validated entry name
         type(counting_source), intent(inout) :: src  !! the data, not yet read
         integer(int64), intent(in) :: known_size  !! number of bytes `src` will deliver
-        integer, intent(in), optional :: level  !! compression level (default 6)
+        integer, intent(in), optional :: level  !! compression level (default 6 for deflate, 3 for Zstandard)
+        integer, intent(in), optional :: method  !! zip_method_deflated (default) or zip_method_zstd
         type(zip_datetime), intent(in), optional :: mtime  !! modification time to record
         type(central_record) :: rec
         type(archive_sink) :: sink
-        integer :: lev
+        integer :: lev, meth
         integer(int64) :: data_start
         logical :: local64
 
-        lev = default_level
-        if (present(level)) lev = level
-        if (lev < 0 .or. lev > 9) then
-            call self%err%set(ZIP_ERR_ARGUMENT, 'compression level must be 0 to 9, not '//itoa(lev))
+        meth = zip_method_deflated
+        if (present(method)) meth = method
+        select case (meth)
+        case (zip_method_deflated)
+            lev = default_level
+            if (present(level)) lev = level
+            if (lev < 0 .or. lev > 9) then
+                call self%err%set(ZIP_ERR_ARGUMENT, 'deflate compression level must be 0 to 9, not '//itoa(lev))
+                return
+            end if
+        case (zip_method_zstd)
+            lev = default_zstd_level
+            if (present(level)) lev = level
+            if (lev < 0 .or. lev > max_zstd_level) then
+                call self%err%set(ZIP_ERR_ARGUMENT, 'Zstandard compression level must be 0 to 19, not '//itoa(lev))
+                return
+            end if
+        case (zip_method_stored)
+            lev = 0
+        case default
+            call self%err%set(ZIP_ERR_ARGUMENT, 'cannot compress with method '//itoa(meth)// &
+                              ' (use zip_method_stored, zip_method_deflated or zip_method_zstd)')
             return
-        end if
+        end select
 
         call open_staging(self)
         if (.not. self%err%ok()) return
@@ -947,8 +988,12 @@ contains
         sink = archive_sink(unit=self%out_unit, pos=data_start)
 
         if (lev > 0) then
-            rec%method = zip_method_deflated
-            call deflate(src, sink, lev, self%err)
+            rec%method = meth
+            if (meth == zip_method_zstd) then
+                call zstd_compress(src, sink, lev, self%err, content_size=known_size)
+            else
+                call deflate(src, sink, lev, self%err)
+            end if
             if (self%err%ok() .and. sink%pos - data_start >= src%total) then
                 ! Compression did not help: start again and store the data.
                 self%high_water = max(self%high_water, sink%pos)
@@ -972,9 +1017,16 @@ contains
             call self%err%set(ZIP_ERR_IO, '"'//name//'" delivered more data than its size')
             return
         end if
-        rec%version_needed = merge(20, 10, rec%method == zip_method_deflated)
-        if (local64 .or. rec%local_offset >= max_u32) rec%version_needed = zip64_version
-        if (rec%version_needed == zip64_version) rec%version_made_by = 3 * 256 + zip64_version
+        select case (rec%method)
+        case (zip_method_deflated)
+            rec%version_needed = 20
+        case (zip_method_zstd)
+            rec%version_needed = zstd_version_needed
+        case default
+            rec%version_needed = 10
+        end select
+        if (local64 .or. rec%local_offset >= max_u32) rec%version_needed = max(rec%version_needed, zip64_version)
+        if (rec%version_needed > 20) rec%version_made_by = 3 * 256 + rec%version_needed
         rec%external_attr = file_attr
         call write_at(self, rec%local_offset, local_header_bytes(rec, local64))
         if (self%err%ok()) call commit_record(self, rec, sink%pos)

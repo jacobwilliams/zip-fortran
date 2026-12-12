@@ -1,0 +1,1122 @@
+!> Zstandard decompression (RFC 8878).
+!>
+!> Streaming: compressed bytes are pulled from a `byte_source` and the
+!> output is pushed to a `byte_sink` after every block, so memory use is
+!> bounded by the frame's window (at most 128 MiB, the reference decoder's
+!> default limit) plus one block. The output buffer grows with the output
+!> actually produced, never from a size claimed in a header.
+!>
+!> Supported: any number of concatenated frames, skippable frames, raw, RLE
+!> and compressed blocks, Huffman-coded literals (1 or 4 streams, new or
+!> repeated tables), FSE-coded sequences (predefined, RLE, new or repeated
+!> tables), and the optional XXH64 content checksum. Frames that need a
+!> dictionary are reported as unsupported.
+!>
+!> Every input is validated: malformed tables, bit streams that are not
+!> consumed exactly, literals or matches that overrun their block, and
+!> offsets reaching before the start of the frame or the window all give
+!> ZIP_ERR_FORMAT, never an out-of-bounds access.
+!>
+!> The structure follows the reference decoder (`zstd_decompress.c`,
+!> `zstd_decompress_block.c`, `huf_decompress.c`; https://github.com/facebook/zstd,
+!> BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates).
+module zip_zstd_decode
+    use zip_kinds, only: int8, int32, int64
+    use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED
+    use zip_stream, only: byte_source, byte_sink
+    use zip_xxhash64, only: xxh64_state
+    use zip_fse, only: fse_dtable, fse_read_ncount, fse_build_dtable, fse_max_log
+    use zip_zstd_tables
+    implicit none
+    private
+
+    public :: zstd_decompress
+
+    !> Input buffer: holds the largest block plus its header, with slack so
+    !> 8-byte loads near the end of a bit stream stay inside the array.
+    integer, parameter :: in_cap = 2 * zstd_block_max + 64
+    !> Spare bytes after the output and literals buffers, for 8-byte copies
+    !> that run past the end of what they copy.
+    integer, parameter :: pad = 32
+    !> First output buffer size; it grows as needed up to the window's needs.
+    integer, parameter :: out_initial = 1048576
+    !> True on little-endian machines, where 8 input bytes can be loaded at once.
+    logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
+    !> Sizes of the dictionary ID field (by flag) and frame content size field (by flag 1..3).
+    integer, parameter :: did_bytes(0:3) = [0, 1, 2, 4]
+    integer, parameter :: fcs_bytes(1:3) = [2, 4, 8]
+    !> Per sequence code kind (0 literal lengths, 1 offsets, 2 match lengths):
+    !> largest code and largest accuracy log.
+    integer, parameter :: kind_max_code(0:2) = [max_ll, max_of, max_ml]
+    integer, parameter :: kind_max_log(0:2) = [ll_log_max, of_log_max, ml_log_max]
+
+    !> Decoding table for one kind of sequence code (literal length, match
+    !> length or offset): per state, the bits for the next state, the base
+    !> of the next state, and the value's base and number of extra bits.
+    type :: seq_table
+        integer :: table_log = -1                       !! -1: no table yet in this frame
+        integer :: nbits(0:2**fse_max_log - 1) = 0
+        integer :: new_state(0:2**fse_max_log - 1) = 0
+        integer :: base(0:2**fse_max_log - 1) = 0
+        integer :: xbits(0:2**fse_max_log - 1) = 0
+    end type seq_table
+
+contains
+
+    !> Decompress every Zstandard frame in `source` into `sink`.
+    subroutine zstd_decompress(source, sink, err, total_out)
+        class(byte_source), intent(inout) :: source  !! compressed data: zero or more frames
+        class(byte_sink), intent(inout) :: sink  !! receives the decompressed data
+        type(zip_error), intent(inout) :: err  !! set on failure
+        integer(int64), intent(out), optional :: total_out  !! number of bytes written to sink
+
+        integer(int8), allocatable :: inbuf(:), out(:), lits(:)
+        integer :: in_pos, in_len
+        logical :: in_eof, failed
+        integer :: op, flushed, fstart     ! output position, flushed up to, first retained byte of the frame
+        integer :: out_cap_max             ! largest the output buffer may grow for this frame
+        integer(int64) :: window_size, fcs, frame_total, total
+        integer :: block_cap               ! largest block of this frame
+        logical :: has_fcs, has_checksum
+        type(xxh64_state) :: xxh
+        ! entropy state, kept between the blocks of a frame
+        type(seq_table) :: ll_t, of_t, ml_t
+        integer(int8) :: hsym(0:2**huf_max_bits_decode - 1)
+        integer :: hnb(0:2**huf_max_bits_decode - 1)
+        integer :: hlog                    ! Huffman table log, 0 if none yet in this frame
+        integer(int64) :: rep(3)
+        integer :: nlit
+
+        allocate(inbuf(in_cap + 16), lits(zstd_block_max + pad))
+        inbuf = 0
+        lits = 0
+        in_pos = 1
+        in_len = 0
+        in_eof = .false.
+        failed = .false.
+        total = 0
+        op = 0
+        do
+            if (.not. have(1)) exit       ! no more frames
+            call frame()
+            if (failed .or. .not. err%ok()) exit
+        end do
+        if (present(total_out)) total_out = total
+
+    contains
+
+        !> Record a decoding error (only the first one is kept).
+        subroutine fail(message)
+            character(len=*), intent(in) :: message  !! what is wrong with the data
+            failed = .true.
+            if (err%ok()) call err%set(ZIP_ERR_FORMAT, 'invalid zstd data: '//message)
+        end subroutine fail
+
+        ! --------------------------------------------------------------
+        ! input
+        ! --------------------------------------------------------------
+
+        !> True if at least n bytes are buffered at inbuf(in_pos:), reading
+        !> more input as needed (n <= in_cap).
+        logical function have(n)
+            integer, intent(in) :: n  !! number of bytes needed
+            integer :: k, got
+            if (in_len - in_pos + 1 >= n) then
+                have = .true.
+                return
+            end if
+            if (in_pos > 1) then
+                k = in_len - in_pos + 1
+                if (k > 0) inbuf(1:k) = inbuf(in_pos:in_len)
+                in_len = k
+                in_pos = 1
+            end if
+            do while (in_len < n .and. .not. in_eof)
+                call source%read(inbuf(in_len + 1:in_cap), got, err)
+                if (.not. err%ok()) then
+                    failed = .true.
+                    exit
+                end if
+                if (got == 0) in_eof = .true.
+                in_len = in_len + got
+            end do
+            have = in_len - in_pos + 1 >= n
+        end function have
+
+        !> Unsigned byte at inbuf(i).
+        integer function ub(i)
+            integer, intent(in) :: i  !! index into inbuf
+            ub = iand(int(inbuf(i)), 255)
+        end function ub
+
+        !> Little-endian value of the n <= 4 bytes at inbuf(i).
+        integer(int64) function le(i, n)
+            integer, intent(in) :: i  !! index of the first byte
+            integer, intent(in) :: n  !! number of bytes
+            integer :: k
+            le = 0
+            do k = n - 1, 0, -1
+                le = ior(shiftl(le, 8), int(ub(i + k), int64))
+            end do
+        end function le
+
+        !> The 8 bytes at inbuf(i) as a little-endian integer.
+        integer(int64) function load64(i)
+            integer, intent(in) :: i  !! index of the first byte
+            integer(int8) :: b8(8)
+            integer :: k
+            if (little_endian) then
+                ! Through a fixed-size array: `transfer` of the slice itself
+                ! compiled to a memcpy call.
+                b8 = inbuf(i:i + 7)
+                load64 = transfer(b8, 0_int64)
+            else
+                load64 = 0
+                do k = 7, 0, -1
+                    load64 = ior(shiftl(load64, 8), int(ub(i + k), int64))
+                end do
+            end if
+        end function load64
+
+        ! --------------------------------------------------------------
+        ! output
+        ! --------------------------------------------------------------
+
+        !> Make room for one more block: grow the output buffer, or slide
+        !> the retained history down to its start.
+        subroutine reserve()
+            integer(int8), allocatable :: tmp(:)
+            integer :: need, cap, keep, k
+            need = op + block_cap + pad
+            if (need <= size(out)) return
+            if (size(out) < out_cap_max) then
+                cap = int(min(int(out_cap_max, int64), max(int(need, int64), 2 * size(out, kind=int64))))
+                allocate(tmp(0:cap - 1))
+                if (op > 0) tmp(0:op - 1) = out(0:op - 1)
+                call move_alloc(tmp, out)
+                if (op + block_cap + pad <= size(out)) return
+            end if
+            ! Keep the last window_size bytes of the frame (all flushed already).
+            keep = int(min(int(op - fstart, int64), window_size))
+            do k = 0, keep - 1
+                out(k) = out(op - keep + k)
+            end do
+            fstart = max(0, fstart - (op - keep))
+            op = keep
+            flushed = op
+        end subroutine reserve
+
+        !> Send the output not yet written to the sink.
+        subroutine flush()
+            if (op == flushed) return
+            if (has_checksum) call xxh%update(out(flushed:op - 1))
+            call sink%put(out(flushed:op - 1), err)
+            if (.not. err%ok()) failed = .true.
+            frame_total = frame_total + (op - flushed)
+            total = total + (op - flushed)
+            flushed = op
+        end subroutine flush
+
+        ! --------------------------------------------------------------
+        ! frames
+        ! --------------------------------------------------------------
+
+        !> Decode one frame (or skip one skippable frame).
+        subroutine frame()
+            integer(int64) :: magic, skip
+            integer :: fhd, fcs_flag, did_flag, hsize, p, wd, k, btype, bsize
+            integer(int64) :: dict_id, wbase
+            logical :: single, last
+
+            if (.not. have(4)) then
+                call fail('truncated frame header')
+                return
+            end if
+            magic = le(in_pos, 4)
+            in_pos = in_pos + 4
+            if (iand(magic, not(15_int64)) == zstd_skippable_magic) then
+                if (.not. have(4)) then
+                    call fail('truncated skippable frame')
+                    return
+                end if
+                skip = le(in_pos, 4)
+                in_pos = in_pos + 4
+                do while (skip > 0)
+                    if (.not. have(1)) then
+                        call fail('truncated skippable frame')
+                        return
+                    end if
+                    k = int(min(skip, int(in_len - in_pos + 1, int64)))
+                    in_pos = in_pos + k
+                    skip = skip - k
+                end do
+                return
+            end if
+            if (magic /= zstd_magic) then
+                call fail('bad magic number')
+                return
+            end if
+
+            ! Frame header.
+            if (.not. have(1)) then
+                call fail('truncated frame header')
+                return
+            end if
+            fhd = ub(in_pos)
+            fcs_flag = shiftr(fhd, 6)
+            single = btest(fhd, 5)
+            has_checksum = btest(fhd, 2)
+            did_flag = iand(fhd, 3)
+            if (btest(fhd, 3)) then
+                call fail('reserved frame header bit is set')
+                return
+            end if
+            hsize = 1 + merge(0, 1, single) + did_bytes(did_flag)
+            if (fcs_flag == 0) then
+                hsize = hsize + merge(1, 0, single)
+            else
+                hsize = hsize + fcs_bytes(fcs_flag)
+            end if
+            if (.not. have(hsize)) then
+                call fail('truncated frame header')
+                return
+            end if
+            p = in_pos + 1
+            window_size = 0
+            if (.not. single) then
+                wd = ub(p)
+                p = p + 1
+                wbase = shiftl(1_int64, zstd_window_log_min + shiftr(wd, 3))
+                window_size = wbase + (wbase / 8) * iand(wd, 7)
+            end if
+            dict_id = 0
+            if (did_flag > 0) then
+                k = did_bytes(did_flag)
+                dict_id = le(p, k)
+                p = p + k
+            end if
+            has_fcs = fcs_flag > 0 .or. single
+            fcs = 0
+            select case (fcs_flag)
+            case (0)
+                if (single) fcs = ub(p)
+            case (1)
+                fcs = le(p, 2) + 256
+            case (2)
+                fcs = le(p, 4)
+            case (3)
+                fcs = ior(le(p, 4), shiftl(le(p + 4, 4), 32))
+                if (fcs < 0) then
+                    call fail('frame content size too large')
+                    return
+                end if
+            end select
+            in_pos = in_pos + hsize
+            if (single) window_size = fcs
+            if (dict_id /= 0) then
+                call err%set(ZIP_ERR_UNSUPPORTED, 'zstd frame needs a dictionary')
+                failed = .true.
+                return
+            end if
+            if (window_size > shiftl(1_int64, zstd_window_log_max)) then
+                call err%set(ZIP_ERR_UNSUPPORTED, 'zstd window is larger than 128 MiB')
+                failed = .true.
+                return
+            end if
+
+            ! Per-frame state.
+            block_cap = int(min(window_size, int(zstd_block_max, int64)))
+            if (has_fcs) then
+                out_cap_max = int(min(fcs, window_size + max(window_size, 4194304_int64))) + block_cap + pad
+            else
+                out_cap_max = int(window_size + max(window_size, 4194304_int64)) + block_cap + pad
+            end if
+            if (.not. allocated(out)) then
+                allocate(out(0:min(out_initial, out_cap_max) - 1))
+            else if (size(out) > out_cap_max) then
+                deallocate(out)
+                allocate(out(0:out_cap_max - 1))
+            end if
+            op = 0
+            flushed = 0
+            fstart = 0
+            frame_total = 0
+            if (has_checksum) call xxh%reset()
+            ll_t%table_log = -1
+            of_t%table_log = -1
+            ml_t%table_log = -1
+            hlog = 0
+            rep = [1_int64, 4_int64, 8_int64]
+
+            ! Blocks.
+            do
+                if (.not. have(3)) then
+                    call fail('truncated block header')
+                    return
+                end if
+                k = int(le(in_pos, 3))
+                in_pos = in_pos + 3
+                last = btest(k, 0)
+                btype = iand(shiftr(k, 1), 3)
+                bsize = shiftr(k, 3)
+                if (bsize > block_cap) then
+                    call fail('block larger than the maximum block size')
+                    return
+                end if
+                call reserve()
+                select case (btype)
+                case (block_raw)
+                    if (.not. have(bsize)) then
+                        call fail('truncated raw block')
+                        return
+                    end if
+                    out(op:op + bsize - 1) = inbuf(in_pos:in_pos + bsize - 1)
+                    in_pos = in_pos + bsize
+                    op = op + bsize
+                case (block_rle)
+                    if (.not. have(1)) then
+                        call fail('truncated RLE block')
+                        return
+                    end if
+                    out(op:op + bsize - 1) = inbuf(in_pos)
+                    in_pos = in_pos + 1
+                    op = op + bsize
+                case (block_compressed)
+                    if (.not. have(bsize)) then
+                        call fail('truncated compressed block')
+                        return
+                    end if
+                    call compressed_block(in_pos, bsize)
+                    in_pos = in_pos + bsize
+                case default
+                    call fail('reserved block type')
+                end select
+                if (failed) return
+                call flush()
+                if (failed) return
+                if (has_fcs .and. frame_total > fcs) then
+                    call fail('frame is longer than its declared content size')
+                    return
+                end if
+                if (last) exit
+            end do
+            if (has_fcs .and. frame_total /= fcs) then
+                call fail('frame is shorter than its declared content size')
+                return
+            end if
+            if (has_checksum) then
+                if (.not. have(4)) then
+                    call fail('truncated content checksum')
+                    return
+                end if
+                if (le(in_pos, 4) /= iand(xxh%digest(), int(z'FFFFFFFF', int64))) then
+                    call fail('content checksum mismatch')
+                    return
+                end if
+                in_pos = in_pos + 4
+            end if
+        end subroutine frame
+
+        ! --------------------------------------------------------------
+        ! compressed blocks
+        ! --------------------------------------------------------------
+
+        !> Decode a compressed block held in inbuf(p0:p0+n-1).
+        subroutine compressed_block(p0, n)
+            integer, intent(in) :: p0  !! index of the block's first byte
+            integer, intent(in) :: n  !! size of the block content
+            integer :: used
+            call literals_section(p0, n, used)
+            if (failed) return
+            call sequences_section(p0 + used, n - used)
+        end subroutine compressed_block
+
+        !> Decode the literals section into lits(1:nlit); `used` is its size.
+        subroutine literals_section(p0, n, used)
+            integer, intent(in) :: p0  !! index of the section's first byte
+            integer, intent(in) :: n  !! bytes available in the block
+            integer, intent(out) :: used  !! size of the literals section
+            integer :: ltype, sf, lhsize, csize, hdr_used
+            integer(int64) :: h
+            logical :: one_stream
+
+            used = 0
+            nlit = 0
+            if (n < 1) then
+                call fail('empty compressed block')
+                return
+            end if
+            ltype = iand(ub(p0), 3)
+            sf = iand(shiftr(ub(p0), 2), 3)
+            select case (ltype)
+            case (set_basic, set_rle)
+                select case (sf)
+                case (0, 2)
+                    lhsize = 1
+                    nlit = shiftr(ub(p0), 3)
+                case (1)
+                    lhsize = 2
+                    if (n < 2) then
+                        call fail('truncated literals header')
+                        return
+                    end if
+                    nlit = int(shiftr(le(p0, 2), 4))
+                case default
+                    lhsize = 3
+                    if (n < 3) then
+                        call fail('truncated literals header')
+                        return
+                    end if
+                    nlit = int(shiftr(le(p0, 3), 4))
+                end select
+                if (nlit > block_cap) then
+                    call fail('too many literals')
+                    return
+                end if
+                if (ltype == set_basic) then
+                    if (lhsize + nlit > n) then
+                        call fail('truncated raw literals')
+                        return
+                    end if
+                    lits(1:nlit) = inbuf(p0 + lhsize:p0 + lhsize + nlit - 1)
+                    used = lhsize + nlit
+                else
+                    if (lhsize + 1 > n) then
+                        call fail('truncated RLE literals')
+                        return
+                    end if
+                    lits(1:nlit) = inbuf(p0 + lhsize)
+                    used = lhsize + 1
+                end if
+            case default   ! compressed or treeless (repeat)
+                if (n < 5) then
+                    call fail('truncated literals header')
+                    return
+                end if
+                h = le(p0, 4)
+                one_stream = sf == 0
+                select case (sf)
+                case (0, 1)
+                    lhsize = 3
+                    nlit = int(iand(shiftr(h, 4), 1023_int64))
+                    csize = int(iand(shiftr(h, 14), 1023_int64))
+                case (2)
+                    lhsize = 4
+                    nlit = int(iand(shiftr(h, 4), 16383_int64))
+                    csize = int(shiftr(h, 18))
+                case default
+                    lhsize = 5
+                    nlit = int(iand(shiftr(h, 4), 262143_int64))
+                    csize = int(shiftr(h, 22)) + shiftl(ub(p0 + 4), 10)
+                end select
+                if (nlit > block_cap) then
+                    call fail('too many literals')
+                    return
+                end if
+                if (.not. one_stream .and. nlit < min_literals_4_streams) then
+                    call fail('too few literals for 4 streams')
+                    return
+                end if
+                if (lhsize + csize > n) then
+                    call fail('truncated compressed literals')
+                    return
+                end if
+                hdr_used = 0
+                if (ltype == set_compressed) then
+                    call read_huffman_table(p0 + lhsize, csize, hdr_used)
+                    if (failed) return
+                else if (hlog == 0) then
+                    call fail('repeated Huffman table without a previous one')
+                    return
+                end if
+                if (one_stream) then
+                    call huf_stream(p0 + lhsize + hdr_used, csize - hdr_used, 0, nlit)
+                else
+                    call huf_4_streams(p0 + lhsize + hdr_used, csize - hdr_used)
+                end if
+                used = lhsize + csize
+            end select
+            lits(nlit + 1:nlit + pad) = 0
+        end subroutine literals_section
+
+        !> Read a Huffman tree description at inbuf(p0:p0+n-1) and build the
+        !> decoding table (hsym, hnb, hlog). `used` is its size.
+        subroutine read_huffman_table(p0, n, used)
+            integer, intent(in) :: p0  !! index of the description's first byte
+            integer, intent(in) :: n  !! bytes available
+            integer, intent(out) :: used  !! size of the description
+            integer :: weights(0:huf_max_symbol), rank_count(0:huf_max_bits_decode)
+            integer :: rank_start(0:huf_max_bits_decode + 1)
+            integer :: hdr, nw, k, wtotal, tl, rest, w, s, length, nb, i
+            integer(int8) :: sym8
+
+            used = 0
+            hdr = ub(p0)
+            weights = 0
+            if (hdr >= 128) then
+                ! Weights stored directly, 4 bits each.
+                nw = hdr - 127
+                used = 1 + (nw + 1) / 2
+                if (used > n) then
+                    call fail('truncated Huffman weights')
+                    return
+                end if
+                do k = 0, nw - 1
+                    if (mod(k, 2) == 0) then
+                        weights(k) = shiftr(ub(p0 + 1 + k / 2), 4)
+                    else
+                        weights(k) = iand(ub(p0 + 1 + k / 2), 15)
+                    end if
+                end do
+            else
+                used = 1 + hdr
+                if (used > n .or. hdr == 0) then
+                    call fail('truncated Huffman weights')
+                    return
+                end if
+                call fse_weights(p0 + 1, hdr, weights, nw)
+                if (failed) return
+            end if
+            ! The last weight is implied: it brings the total to a power of 2.
+            rank_count = 0
+            wtotal = 0
+            do k = 0, nw - 1
+                if (weights(k) > huf_max_bits_decode) then
+                    call fail('Huffman weight too large')
+                    return
+                end if
+                rank_count(weights(k)) = rank_count(weights(k)) + 1
+                if (weights(k) > 0) wtotal = wtotal + 2**(weights(k) - 1)
+            end do
+            if (wtotal == 0) then
+                call fail('Huffman weights are all zero')
+                return
+            end if
+            tl = highbit(wtotal) + 1
+            if (tl > huf_max_bits_decode) then
+                call fail('Huffman code too long')
+                return
+            end if
+            rest = 2**tl - wtotal
+            if (rest /= 2**highbit(rest)) then
+                call fail('Huffman weights do not sum to a power of 2')
+                return
+            end if
+            weights(nw) = highbit(rest) + 1
+            rank_count(weights(nw)) = rank_count(weights(nw)) + 1
+            if (rank_count(1) < 2 .or. mod(rank_count(1), 2) /= 0) then
+                call fail('invalid Huffman tree')
+                return
+            end if
+            ! Codes of weight 1 (longest) first, then 2, ..., symbols in order.
+            rank_start(1) = 0
+            do w = 1, tl
+                rank_start(w + 1) = rank_start(w) + rank_count(w) * 2**(w - 1)
+            end do
+            do s = 0, nw
+                w = weights(s)
+                if (w == 0) cycle
+                length = 2**(w - 1)
+                nb = tl + 1 - w
+                sym8 = int(s - shiftl(shiftr(s, 7), 8), int8)
+                do i = rank_start(w), rank_start(w) + length - 1
+                    hsym(i) = sym8
+                    hnb(i) = nb
+                end do
+                rank_start(w) = rank_start(w) + length
+            end do
+            hlog = tl
+        end subroutine read_huffman_table
+
+        !> Decode FSE-compressed Huffman weights at inbuf(p0:p0+n-1): two
+        !> interleaved states share one table and decoding stops when the
+        !> bit stream is overrun (FSE_decompress_usingDTable).
+        subroutine fse_weights(p0, n, weights, nw)
+            integer, intent(in) :: p0  !! index of the first byte
+            integer, intent(in) :: n  !! size in bytes
+            integer, intent(out) :: weights(0:)  !! the decoded weights
+            integer, intent(out) :: nw  !! number of weights decoded
+            type(fse_dtable) :: dt
+            integer :: norm(0:15), max_sym, tl, hb, s1, s2, bitpos, sp, sn
+            logical :: ok, over
+
+            nw = 0
+            max_sym = 15
+            call fse_read_ncount(inbuf, p0, n, huf_weights_log_max, norm, max_sym, tl, hb, ok)
+            if (ok) call fse_build_dtable(norm, max_sym, tl, dt, ok)
+            if (.not. ok) then
+                call fail('invalid Huffman weight table')
+                return
+            end if
+            sp = p0 + hb
+            sn = n - hb
+            call stream_start(sp, sn, bitpos)
+            if (failed) return
+            over = .false.
+            s1 = bits(sp, bitpos, tl, over)
+            s2 = bits(sp, bitpos, tl, over)
+            if (over) then
+                call fail('truncated Huffman weights')
+                return
+            end if
+            do
+                if (nw > huf_max_symbol - 2) then
+                    call fail('too many Huffman weights')
+                    return
+                end if
+                weights(nw) = dt%symbol(s1)
+                nw = nw + 1
+                s1 = dt%new_state(s1) + bits(sp, bitpos, dt%nbits(s1), over)
+                if (over) then
+                    weights(nw) = dt%symbol(s2)
+                    nw = nw + 1
+                    exit
+                end if
+                if (nw > huf_max_symbol - 2) then
+                    call fail('too many Huffman weights')
+                    return
+                end if
+                weights(nw) = dt%symbol(s2)
+                nw = nw + 1
+                s2 = dt%new_state(s2) + bits(sp, bitpos, dt%nbits(s2), over)
+                if (over) then
+                    weights(nw) = dt%symbol(s1)
+                    nw = nw + 1
+                    exit
+                end if
+            end do
+        end subroutine fse_weights
+
+        !> Start a backward bit stream in inbuf(p0:p0+n-1): `bitpos` is the
+        !> number of bits before the end-of-stream marker (the highest set
+        !> bit of the last byte).
+        subroutine stream_start(p0, n, bitpos)
+            integer, intent(in) :: p0  !! index of the stream's first byte
+            integer, intent(in) :: n  !! size in bytes
+            integer, intent(out) :: bitpos  !! bits available
+            bitpos = 0
+            if (n < 1) then
+                call fail('empty bit stream')
+                return
+            end if
+            if (inbuf(p0 + n - 1) == 0) then
+                call fail('bit stream has no end marker')
+                return
+            end if
+            bitpos = 8 * (n - 1) + highbit(ub(p0 + n - 1))
+        end subroutine stream_start
+
+        !> Read the next k bits (k <= 31) of the backward stream starting at
+        !> inbuf(p0); see read_bits.
+        integer function bits(p0, bitpos, k, over)
+            integer, intent(in) :: p0  !! index of the stream's first byte
+            integer, intent(inout) :: bitpos  !! bits still unread
+            integer, intent(in) :: k  !! number of bits
+            logical, intent(inout) :: over  !! set if the stream is overrun
+            bits = read_bits(inbuf, p0, bitpos, k, over)
+        end function bits
+
+        !> Decode `cnt` literals from the Huffman stream inbuf(p0:p0+n-1)
+        !> into lits(d0+1:d0+cnt); the stream must be used up exactly.
+        subroutine huf_stream(p0, n, d0, cnt)
+            integer, intent(in) :: p0  !! index of the stream's first byte
+            integer, intent(in) :: n  !! size in bytes
+            integer, intent(in) :: d0  !! literals already in lits before this stream
+            integer, intent(in) :: cnt  !! number of literals to decode
+            integer :: bitpos, k, b, avail, idx, mask, nb
+            integer(int64) :: v
+            call stream_start(p0, n, bitpos)
+            if (failed) return
+            mask = 2**hlog - 1
+            k = 0
+            do while (k < cnt)
+                if (bitpos >= 57) then
+                    ! One 8-byte load serves several symbols.
+                    b = shiftr(bitpos - 57, 3)
+                    v = load64(p0 + b)
+                    avail = bitpos - 8 * b
+                    do while (avail >= hlog .and. k < cnt)
+                        idx = int(iand(shiftr(v, avail - hlog), int(mask, int64)))
+                        k = k + 1
+                        lits(d0 + k) = hsym(idx)
+                        avail = avail - hnb(idx)
+                    end do
+                    bitpos = 8 * b + avail
+                else
+                    if (bitpos >= hlog) then
+                        idx = int(iand(shiftr(load64(p0 + shiftr(bitpos - hlog, 3)), iand(bitpos - hlog, 7)), &
+                                       int(mask, int64)))
+                    else
+                        idx = int(shiftl(iand(load64(p0), shiftl(1_int64, bitpos) - 1), hlog - bitpos))
+                    end if
+                    nb = hnb(idx)
+                    if (nb > bitpos) then
+                        call fail('Huffman stream overrun')
+                        return
+                    end if
+                    k = k + 1
+                    lits(d0 + k) = hsym(idx)
+                    bitpos = bitpos - nb
+                end if
+            end do
+            if (bitpos /= 0) call fail('Huffman stream not fully used')
+        end subroutine huf_stream
+
+        !> Decode nlit literals from four Huffman streams at inbuf(p0:p0+n-1).
+        subroutine huf_4_streams(p0, n)
+            integer, intent(in) :: p0  !! index of the jump table
+            integer, intent(in) :: n  !! size of jump table and streams
+            integer :: s1, s2, s3, s4, seg, p
+            if (n < 10) then
+                call fail('truncated Huffman streams')
+                return
+            end if
+            s1 = int(le(p0, 2))
+            s2 = int(le(p0 + 2, 2))
+            s3 = int(le(p0 + 4, 2))
+            s4 = n - 6 - s1 - s2 - s3
+            if (s4 < 1 .or. s1 < 1 .or. s2 < 1 .or. s3 < 1) then
+                call fail('invalid Huffman jump table')
+                return
+            end if
+            seg = (nlit + 3) / 4
+            p = p0 + 6
+            call huf_stream(p, s1, 0, seg)
+            if (failed) return
+            p = p + s1
+            call huf_stream(p, s2, seg, seg)
+            if (failed) return
+            p = p + s2
+            call huf_stream(p, s3, 2 * seg, seg)
+            if (failed) return
+            p = p + s3
+            call huf_stream(p, s4, 3 * seg, nlit - 3 * seg)
+        end subroutine huf_4_streams
+
+        !> Decode the sequences section at inbuf(p0:p0+n-1) and execute the
+        !> sequences, writing the block's output.
+        subroutine sequences_section(p0, n)
+            integer, intent(in) :: p0  !! index of the section's first byte
+            integer, intent(in) :: n  !! size of the section
+            integer :: nseq, p, modes, bitpos, i, used
+            integer :: lls, ofs, mls, ll, ml, ofc, lpos, block_end
+            integer(int64) :: ofv, off
+            logical :: over
+
+            if (n < 1) then
+                call fail('missing sequences section')
+                return
+            end if
+            p = p0
+            nseq = ub(p)
+            if (nseq < 128) then
+                p = p + 1
+            else if (nseq < 255) then
+                if (n < 2) then
+                    call fail('truncated sequences header')
+                    return
+                end if
+                nseq = shiftl(nseq - 128, 8) + ub(p + 1)
+                p = p + 2
+            else
+                if (n < 3) then
+                    call fail('truncated sequences header')
+                    return
+                end if
+                nseq = int(le(p + 1, 2)) + 32512
+                p = p + 3
+            end if
+            block_end = op + block_cap
+            if (nseq == 0) then
+                if (p /= p0 + n) then
+                    call fail('data after an empty sequences section')
+                    return
+                end if
+                call copy_literals(1, nlit, block_end)
+                return
+            end if
+            if (p >= p0 + n) then
+                call fail('truncated sequences header')
+                return
+            end if
+            modes = ub(p)
+            p = p + 1
+            if (iand(modes, 3) /= 0) then
+                call fail('reserved sequence mode bits are set')
+                return
+            end if
+            call seq_table_for(ll_t, shiftr(modes, 6), p, p0 + n - p, 0, used)
+            if (failed) return
+            p = p + used
+            call seq_table_for(of_t, iand(shiftr(modes, 4), 3), p, p0 + n - p, 1, used)
+            if (failed) return
+            p = p + used
+            call seq_table_for(ml_t, iand(shiftr(modes, 2), 3), p, p0 + n - p, 2, used)
+            if (failed) return
+            p = p + used
+
+            ! The bit stream fills the rest of the block.
+            call stream_start(p, p0 + n - p, bitpos)
+            if (failed) return
+            over = .false.
+            lls = read_bits(inbuf, p, bitpos, ll_t%table_log, over)
+            ofs = read_bits(inbuf, p, bitpos, of_t%table_log, over)
+            mls = read_bits(inbuf, p, bitpos, ml_t%table_log, over)
+            lpos = 0
+            do i = 1, nseq
+                ofc = of_t%xbits(ofs)
+                ofv = shiftl(1_int64, ofc) + read_bits(inbuf, p, bitpos, ofc, over)
+                ml = ml_t%base(mls) + read_bits(inbuf, p, bitpos, ml_t%xbits(mls), over)
+                ll = ll_t%base(lls) + read_bits(inbuf, p, bitpos, ll_t%xbits(lls), over)
+                ! Repeat offsets (RFC 8878, 3.1.2.5).
+                if (ofv > 3) then
+                    off = ofv - 3
+                    rep(3) = rep(2)
+                    rep(2) = rep(1)
+                    rep(1) = off
+                else
+                    if (ll == 0) ofv = ofv + 1
+                    select case (int(ofv))
+                    case (1)
+                        off = rep(1)
+                    case (2)
+                        off = rep(2)
+                        rep(2) = rep(1)
+                        rep(1) = off
+                    case (3)
+                        off = rep(3)
+                        rep(3) = rep(2)
+                        rep(2) = rep(1)
+                        rep(1) = off
+                    case default
+                        off = rep(1) - 1
+                        if (off == 0) then
+                            call fail('repeat offset of zero')
+                            return
+                        end if
+                        rep(3) = rep(2)
+                        rep(2) = rep(1)
+                        rep(1) = off
+                    end select
+                end if
+                if (i < nseq) then
+                    lls = ll_t%new_state(lls) + read_bits(inbuf, p, bitpos, ll_t%nbits(lls), over)
+                    mls = ml_t%new_state(mls) + read_bits(inbuf, p, bitpos, ml_t%nbits(mls), over)
+                    ofs = of_t%new_state(ofs) + read_bits(inbuf, p, bitpos, of_t%nbits(ofs), over)
+                end if
+                if (over) then
+                    call fail('sequence bit stream overrun')
+                    return
+                end if
+                ! Execute: literals, then the match.
+                if (ll > nlit - lpos) then
+                    call fail('sequence uses more literals than the block has')
+                    return
+                end if
+                if (op + ll + ml > block_end) then
+                    call fail('block output larger than the maximum block size')
+                    return
+                end if
+                call copy_literals(lpos + 1, ll, block_end)
+                lpos = lpos + ll
+                if (off > op - fstart .or. off > window_size) then
+                    call fail('offset reaches before the start of the window')
+                    return
+                end if
+                call copy_match(int(off), ml)
+            end do
+            if (bitpos /= 0) then
+                call fail('sequence bit stream not fully used')
+                return
+            end if
+            call copy_literals(lpos + 1, nlit - lpos, block_end)
+        end subroutine sequences_section
+
+        !> Set up `t` for one sequence code kind from its mode, reading a
+        !> table description at inbuf(p:p+n-1) if there is one.
+        subroutine seq_table_for(t, mode, p, n, kind, used)
+            type(seq_table), intent(inout) :: t  !! the table
+            integer, intent(in) :: mode  !! set_basic, set_rle, set_compressed or set_repeat
+            integer, intent(in) :: p  !! index of the description
+            integer, intent(in) :: n  !! bytes available
+            integer, intent(in) :: kind  !! 0 literal lengths, 1 offsets, 2 match lengths
+            integer, intent(out) :: used  !! bytes used
+            integer :: norm(0:max_ml), max_sym, tl, max_log, sym
+            logical :: ok
+            used = 0
+            select case (mode)
+            case (set_basic)
+                select case (kind)
+                case (0)
+                    call build_seq_table(t, ll_default_norm, max_ll, ll_default_log, kind, ok)
+                case (1)
+                    call build_seq_table(t, of_default_norm, of_default_max, of_default_log, kind, ok)
+                case default
+                    call build_seq_table(t, ml_default_norm, max_ml, ml_default_log, kind, ok)
+                end select
+            case (set_rle)
+                if (n < 1) then
+                    call fail('truncated RLE sequence table')
+                    return
+                end if
+                sym = ub(p)
+                used = 1
+                if (sym > kind_max_code(kind)) then
+                    call fail('RLE sequence code out of range')
+                    return
+                end if
+                t%table_log = 0
+                t%nbits(0) = 0
+                t%new_state(0) = 0
+                call set_value(t, 0, sym, kind)
+                ok = .true.
+            case (set_compressed)
+                max_sym = kind_max_code(kind)
+                max_log = kind_max_log(kind)
+                call fse_read_ncount(inbuf, p, n, max_log, norm, max_sym, tl, used, ok)
+                if (ok) call build_seq_table(t, norm, max_sym, tl, kind, ok)
+            case default
+                ok = t%table_log >= 0
+                if (.not. ok) then
+                    call fail('repeated sequence table without a previous one')
+                    return
+                end if
+            end select
+            if (.not. ok) call fail('invalid sequence table')
+        end subroutine seq_table_for
+
+        !> Copy cnt literals starting at lits(first) to the output.
+        subroutine copy_literals(first, cnt, block_end)
+            integer, intent(in) :: first  !! index of the first literal
+            integer, intent(in) :: cnt  !! number of literals
+            integer, intent(in) :: block_end  !! the block may not write past here
+            integer :: k
+            integer(int8) :: b8(8)
+            if (cnt <= 0) return
+            if (op + cnt > block_end) then
+                call fail('block output larger than the maximum block size')
+                return
+            end if
+            do k = 0, cnt - 1, 8
+                b8 = lits(first + k:first + k + 7)
+                out(op + k:op + k + 7) = b8
+            end do
+            op = op + cnt
+        end subroutine copy_literals
+
+        !> Append a match of length ml at distance d (1 <= d <= op - fstart).
+        subroutine copy_match(d, ml)
+            integer, intent(in) :: d  !! distance back
+            integer, intent(in) :: ml  !! match length
+            integer :: k, s, dd, first
+            integer(int8) :: b8(8)
+            s = op
+            if (d >= 8) then
+                ! With d >= 8 every byte read was written before, even when
+                ! the ranges overlap; the last chunk may write up to 7 bytes
+                ! past the match, into the padding.
+                do k = 0, ml - 1, 8
+                    b8 = out(s - d + k:s - d + k + 7)
+                    out(s + k:s + k + 7) = b8
+                end do
+            else
+                ! Short distance: byte by byte until the distance dd (the first
+                ! multiple of d that is at least 8) reaches only bytes already
+                ! written, then 8 at a time from dd back (as in inflate).
+                dd = d * ((7 + d) / d)
+                first = min(ml, dd - d)
+                do k = 0, first - 1
+                    out(s + k) = out(s + k - d)
+                end do
+                do k = first, ml - 1, 8
+                    b8 = out(s + k - dd:s + k - dd + 7)
+                    out(s + k:s + k + 7) = b8
+                end do
+            end if
+            op = op + ml
+        end subroutine copy_match
+
+    end subroutine zstd_decompress
+
+    !> Read the next k bits (k <= 31) of a backward bit stream starting at
+    !> buf(p0), whose unread bits are the lowest `bitpos` bits from p0.
+    !> Bits before the start read as zeros and set `over`. (Module level,
+    !> so that the compiler can inline it in the sequence loop.)
+    integer function read_bits(buf, p0, bitpos, k, over)
+        integer(int8), intent(in), contiguous :: buf(:)  !! the input (8 bytes of padding after the stream)
+        integer, intent(in) :: p0  !! index of the stream's first byte
+        integer, intent(inout) :: bitpos  !! bits still unread
+        integer, intent(in) :: k  !! number of bits
+        logical, intent(inout) :: over  !! set if the stream is overrun
+        integer(int8) :: b8(8)
+        integer(int64) :: x
+        integer :: q, i, j
+        q = bitpos - k
+        if (q >= 0) then
+            i = p0 + shiftr(q, 3)
+        else
+            i = p0
+        end if
+        if (little_endian) then
+            b8 = buf(i:i + 7)
+            x = transfer(b8, 0_int64)
+        else
+            x = 0
+            do j = 7, 0, -1
+                x = ior(shiftl(x, 8), iand(int(buf(i + j), int64), 255_int64))
+            end do
+        end if
+        if (q >= 0) then
+            read_bits = int(iand(shiftr(x, iand(q, 7)), shiftl(1_int64, k) - 1))
+        else
+            if (bitpos > 0) then
+                read_bits = int(shiftl(iand(x, shiftl(1_int64, bitpos) - 1), -q))
+            else
+                read_bits = 0
+            end if
+            over = .true.
+        end if
+        bitpos = q
+    end function read_bits
+
+    !> Build a sequence decoding table from a normalized distribution.
+    pure subroutine build_seq_table(t, norm, max_symbol, table_log, kind, ok)
+        type(seq_table), intent(inout) :: t  !! the table
+        integer, intent(in) :: norm(0:)  !! normalized counts
+        integer, intent(in) :: max_symbol  !! largest code
+        integer, intent(in) :: table_log  !! accuracy log
+        integer, intent(in) :: kind  !! 0 literal lengths, 1 offsets, 2 match lengths
+        logical, intent(out) :: ok  !! false if the distribution is invalid
+        type(fse_dtable) :: dt
+        integer :: u
+        call fse_build_dtable(norm, max_symbol, table_log, dt, ok)
+        if (.not. ok) return
+        t%table_log = table_log
+        do u = 0, 2**table_log - 1
+            t%nbits(u) = dt%nbits(u)
+            t%new_state(u) = dt%new_state(u)
+            call set_value(t, u, dt%symbol(u), kind)
+        end do
+    end subroutine build_seq_table
+
+    !> Fill in the value base and extra bits of state u for code `sym`.
+    !> Offsets store the code itself in xbits (the base is 2**code).
+    pure subroutine set_value(t, u, sym, kind)
+        type(seq_table), intent(inout) :: t  !! the table
+        integer, intent(in) :: u  !! the state
+        integer, intent(in) :: sym  !! the code
+        integer, intent(in) :: kind  !! 0 literal lengths, 1 offsets, 2 match lengths
+        select case (kind)
+        case (0)
+            t%base(u) = ll_base(sym)
+            t%xbits(u) = ll_bits(sym)
+        case (1)
+            t%base(u) = 0
+            t%xbits(u) = sym
+        case default
+            t%base(u) = ml_base(sym)
+            t%xbits(u) = ml_bits(sym)
+        end select
+    end subroutine set_value
+
+end module zip_zstd_decode

@@ -17,6 +17,7 @@ contains
         type(unittest_type), allocatable, intent(out) :: testsuite(:)  !! the tests in this suite
         testsuite = [ &
             new_unittest('deflate-levels', test_levels), &
+            new_unittest('zstd-entries', test_zstd), &
             new_unittest('cp437-name', test_cp437), &
             new_unittest('extract-all', test_extract_all), &
             new_unittest('extract-to-dir', test_extract_to_dir), &
@@ -74,6 +75,38 @@ contains
         call check(error, ist, ZIP_OK, 'test')
         call z%close()
     end subroutine test_levels
+
+    !> Every Zstandard entry of zstd.zip (written by Python's zipfile, frames
+    !> without content size) extracts with the right size and CRC.
+    subroutine test_zstd(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        type(zip_entry) :: e
+        integer(int8), allocatable :: b(:)
+        character(len=:), allocatable :: s, msg
+        integer :: i, ist
+        call z%open(fixture('zstd.zip'), stat=ist, errmsg=msg)
+        if (ist /= ZIP_OK) then
+            call test_failed(error, msg); return
+        end if
+        do i = 1, z%count()
+            call z%get_entry(i, e)
+            call check(error, e%method, zip_method_zstd, e%name//': method'); if (allocated(error)) return
+            call z%extract(i, to_bytes=b, stat=ist, errmsg=msg)
+            if (ist /= ZIP_OK) then
+                call test_failed(error, e%name//': '//msg); return
+            end if
+            call check(error, size(b, kind=int64), e%size, e%name//': size'); if (allocated(error)) return
+            call check(error, crc32_update(0_int64, b), e%crc, e%name//': CRC'); if (allocated(error)) return
+        end do
+        call z%extract('short.txt', to_string=s, stat=ist)
+        call check(error, s, 'hello hello hello'//achar(10), 'short.txt'); if (allocated(error)) return
+        call z%extract('big.bin', to_bytes=b, stat=ist)
+        call check(error, all(b == big_data()), 'big.bin'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_OK, 'test')
+        call z%close()
+    end subroutine test_zstd
 
     !> A name without the UTF-8 flag is converted from CP437; the fixture's
     !> content is the expected UTF-8 name (made by Python's cp437 codec).

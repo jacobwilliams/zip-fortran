@@ -1,4 +1,4 @@
-"""Benchmark zip-fortran against zlib (through Python) and Info-ZIP zip/unzip.
+"""Benchmark zip-fortran against zlib and libzstd (through Python) and Info-ZIP zip/unzip.
 
 Run from the repository root with:  pixi run -e py bench
 
@@ -8,6 +8,8 @@ example/bench.f90 (release build) times CRC-32, writing a one-entry archive
 at levels 1, 6 and 9, testing it (inflate + CRC) and extracting it to a file.
 The same operations are timed with Python's zlib and zipfile, and with the
 zip and unzip commands if they are installed. Every time is the best of 3.
+Zstandard archives (levels 1, 3, 9 and 19) are compared with Python's
+zipfile and compression.zstd (libzstd); level 19 is written only once.
 """
 
 import pathlib
@@ -21,6 +23,7 @@ import zlib
 
 OUT = pathlib.Path("build/tmp/bench")
 LEVELS = (1, 6, 9)
+ZSTD_LEVELS = (1, 3, 9, 19)
 REPEATS = 3
 
 
@@ -45,9 +48,9 @@ def make_corpus(path):
     return data
 
 
-def best(fn):
+def best(fn, repeats=REPEATS):
     t = float("inf")
-    for _ in range(REPEATS):
+    for _ in range(repeats):
         t0 = time.perf_counter()
         fn()
         t = min(t, time.perf_counter() - t0)
@@ -56,14 +59,16 @@ def best(fn):
 
 def python_times(corpus, data):
     res = {"crc32": (best(lambda: zlib.crc32(data)), len(data), len(data))}
-    for lev in LEVELS:
-        arc = OUT / f"py_{lev}.zip"
+    runs = [("", zipfile.ZIP_DEFLATED, lev) for lev in LEVELS]
+    runs += [("z", zipfile.ZIP_ZSTANDARD, lev) for lev in ZSTD_LEVELS]
+    for prefix, method, lev in runs:
+        arc = OUT / f"py_{prefix}{lev}.zip"
 
         def write():
-            with zipfile.ZipFile(arc, "w", zipfile.ZIP_DEFLATED, compresslevel=lev) as zf:
+            with zipfile.ZipFile(arc, "w", method, compresslevel=lev) as zf:
                 zf.write(corpus, "data")
 
-        res[f"write_{lev}"] = (best(write), len(data), arc.stat().st_size)
+        res[f"{prefix}write_{lev}"] = (best(write, 1 if lev == 19 else REPEATS), len(data), arc.stat().st_size)
         with zipfile.ZipFile(arc) as zf:
             csize = zf.getinfo("data").compress_size
 
@@ -72,11 +77,11 @@ def python_times(corpus, data):
                 zf.testzip()
 
         def extract():
-            with zipfile.ZipFile(arc) as zf, zf.open("data") as src, open(OUT / f"py_{lev}.out", "wb") as dst:
+            with zipfile.ZipFile(arc) as zf, zf.open("data") as src, open(OUT / f"py_{prefix}{lev}.out", "wb") as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
 
-        res[f"read_{lev}"] = (best(read), csize, len(data))
-        res[f"extract_{lev}"] = (best(extract), csize, len(data))
+        res[f"{prefix}read_{lev}"] = (best(read), csize, len(data))
+        res[f"{prefix}extract_{lev}"] = (best(extract), csize, len(data))
     return res
 
 
@@ -105,7 +110,8 @@ def fortran_times(corpus):
     res = {}
     for line in r.stdout.splitlines():
         fields = line.split()
-        if len(fields) == 4 and fields[0].split("_")[0] in ("crc32", "write", "read", "extract"):
+        if len(fields) == 4 and fields[0].split("_")[0] in ("crc32", "write", "read", "extract",
+                                                             "zwrite", "zread", "zextract"):
             res[fields[0]] = (float(fields[1]), int(fields[2]), int(fields[3]))
     return res
 
@@ -139,6 +145,17 @@ def main():
         if iz:
             line += f"   Info-ZIP {iz[f'write_{lev}'][2]:>10}"
         print(line)
+
+    print(f"\nZstandard\n{'operation':<12} {'zip-fortran':>16} {'Python libzstd':>16} {'ratio':>8}")
+    print("-" * 56)
+    for lev in ZSTD_LEVELS:
+        for op in ("write", "read", "extract"):
+            name = f"z{op}_{lev}"
+            t = ours[name][0]
+            print(f"{name:<12} {mb / t:>11.1f} MB/s {mb / py[name][0]:>11.1f} MB/s {t / py[name][0]:>7.2f}x")
+    print("\ncompressed size (bytes)")
+    for lev in ZSTD_LEVELS:
+        print(f"zstd level {lev:>2}: zip-fortran {ours[f'zwrite_{lev}'][2]:>10}   libzstd {py[f'zwrite_{lev}'][2]:>10}")
     print("\nMB/s are of uncompressed data. 'ratio to zlib' is zip-fortran's time over Python's (lower is better).")
     print("Python's archive sizes include headers; zip-fortran's is the entry's compressed size.")
 

@@ -27,7 +27,7 @@ ci = { depends-on = ["test", "test-release"], description = "Everything CI runs"
 # Python is only used to generate and cross-check test fixtures; the library
 # and its tests do not need it (fixtures are committed).
 [feature.py.dependencies]
-python = ">=3.13"
+python = ">=3.14"
 
 [feature.py.tasks]
 fixtures = { cmd = "python -I test/fixtures/make_fixtures.py test/fixtures", description = "Regenerate the committed test fixture archives" }

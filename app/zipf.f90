@@ -4,10 +4,14 @@
 !>     zipf t ARCHIVE                     test every entry's CRC
 !>     zipf x ARCHIVE [-d DIR] [NAME...]  extract everything, or the named entries, under DIR
 !>     zipf p ARCHIVE NAME                print an entry to standard output
-!>     zipf c ARCHIVE [-0..-9] FILE...    create ARCHIVE (replacing it) from files
-!>     zipf a ARCHIVE [-0..-9] FILE...    add files to ARCHIVE (created if missing)
+!>     zipf c ARCHIVE [OPTIONS] FILE...   create ARCHIVE (replacing it) from files
+!>     zipf a ARCHIVE [OPTIONS] FILE...   add files to ARCHIVE (created if missing)
 !>     zipf d ARCHIVE NAME...             delete entries
 !>     zipf r ARCHIVE OLD NEW             rename an entry
+!>
+!> Options of c and a: -0 .. -9 set the deflate level (default 6; -0
+!> stores); --zstd compresses with Zstandard instead, with levels -1 ..
+!> -19 (default 3).
 !>
 !> Files are stored under their path as given, without any drive letter or
 !> leading '/'. Directories cannot be added recursively: standard Fortran
@@ -27,7 +31,7 @@ program zipf
     character(len=:), allocatable :: cmd, archive, dir, errmsg
     type(operand), allocatable :: args(:)    ! operands after the archive, options removed
     type(zip_archive) :: z
-    integer :: level, ist, nargs
+    integer :: level, method, ist, nargs    ! level -1: the method's default
 
     call parse()
     select case (cmd)
@@ -57,12 +61,13 @@ program zipf
 
 contains
 
-    !> Read the command line into cmd, archive, dir, level and args.
+    !> Read the command line into cmd, archive, dir, level, method and args.
     subroutine parse()
         character(len=:), allocatable :: a
         integer :: i, n
         n = command_argument_count()
-        level = 6
+        level = -1
+        method = zip_method_deflated
         dir = '.'
         nargs = 0
         allocate(args(max(n, 1)))
@@ -86,9 +91,14 @@ contains
                 i = i + 2
                 cycle
             end if
-            if (len(a) == 2) then
-                if (a(1:1) == '-' .and. verify(a(2:2), '0123456789') == 0) then
-                    level = iachar(a(2:2)) - iachar('0')
+            if (a == '--zstd') then
+                method = zip_method_zstd
+                i = i + 1
+                cycle
+            end if
+            if (len(a) == 2 .or. len(a) == 3) then
+                if (a(1:1) == '-' .and. verify(a(2:), '0123456789') == 0) then
+                    read(a(2:), *) level
                     i = i + 1
                     cycle
                 end if
@@ -131,11 +141,13 @@ contains
                         '       zipf t ARCHIVE                     test every entry', &
                         '       zipf x ARCHIVE [-d DIR] [NAME...]  extract (all, or the named entries)', &
                         '       zipf p ARCHIVE NAME                print an entry to standard output', &
-                        '       zipf c ARCHIVE [-0..-9] FILE...    create ARCHIVE from files', &
-                        '       zipf a ARCHIVE [-0..-9] FILE...    add files to ARCHIVE', &
+                        '       zipf c ARCHIVE [OPTIONS] FILE...   create ARCHIVE from files', &
+                        '       zipf a ARCHIVE [OPTIONS] FILE...   add files to ARCHIVE', &
                         '       zipf d ARCHIVE NAME...             delete entries', &
                         '       zipf r ARCHIVE OLD NEW             rename an entry', &
-                        '       zipf --version'
+                        '       zipf --version', &
+                        'options of c and a: -0 .. -9  deflate level (default 6, -0 stores)', &
+                        '                    --zstd    use Zstandard, levels -1 .. -19 (default 3)'
         if (len(msg) > 0) stop 2, quiet=.true.
         stop
     end subroutine usage
@@ -160,7 +172,7 @@ contains
     subroutine list()
         type(zip_entry) :: e
         integer(int64) :: total, ctotal
-        character(len=7) :: method
+        character(len=7) :: mname
         character(len=16) :: when
         integer :: i
         call open_archive('r')
@@ -173,15 +185,17 @@ contains
             call z%get_entry(i, e)
             select case (e%method)
             case (zip_method_stored)
-                method = 'Stored'
+                mname = 'Stored'
             case (zip_method_deflated)
-                method = 'Deflate'
+                mname = 'Deflate'
+            case (zip_method_zstd)
+                mname = 'Zstd'
             case default
-                write(method, '(a,i0)') 'M', e%method
+                write(mname, '(a,i0)') 'M', e%method
             end select
             write(when, '(i4.4,"-",i2.2,"-",i2.2,1x,i2.2,":",i2.2)') e%mtime%year, e%mtime%month, e%mtime%day, &
                                                                       e%mtime%hour, e%mtime%minute
-            write(output_unit, '(i12,1x,i12,1x,a7,1x,a16,2x,a)') e%size, e%compressed_size, method, when, e%name
+            write(output_unit, '(i12,1x,i12,1x,a7,1x,a16,2x,a)') e%size, e%compressed_size, mname, when, e%name
             total = total + e%size
             ctotal = ctotal + e%compressed_size
         end do
@@ -226,7 +240,11 @@ contains
         if (nargs == 0) call usage('no files to add')
         call open_archive(mode)
         do i = 1, nargs
-            call z%add_file(args(i)%s, level=level, stat=ist, errmsg=errmsg)
+            if (level >= 0) then
+                call z%add_file(args(i)%s, level=level, method=method, stat=ist, errmsg=errmsg)
+            else
+                call z%add_file(args(i)%s, method=method, stat=ist, errmsg=errmsg)
+            end if
             if (ist /= ZIP_OK) call z%close(discard=.true.)
             call check('add '//args(i)%s)
         end do

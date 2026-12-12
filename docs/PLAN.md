@@ -20,7 +20,7 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 ## Non-goals (v1)
 
 - Encryption (ZipCrypto or AES)
-- Compression methods other than 0 (stored) and 8 (deflate). Others are detected and reported as unsupported.
+- Compression methods other than 0 (stored), 8 (deflate) and 93 (Zstandard, added after v0.1.0). Others are detected and reported as unsupported.
 - Archives split across multiple disks or files
 - Preserving Unix permissions or extended attributes
 - Adding a whole directory recursively. Standard Fortran cannot list a directory's contents, so this is a candidate for v2 using C-library calls.
@@ -34,12 +34,15 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 - Existing archives can be modified (mode `'a'`): entries can be added, removed, renamed, or extracted and removed, and the changes committed safely.
 - ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
 - The `zipf` command-line tool lists, tests, extracts, prints, creates, adds to, deletes from and renames in archives. API docs build with FORD (`pixi run -e docs docs`). The README has usage examples, and `pixi run -e py bench` measures speed against zlib and Info-ZIP.
+- **Zstandard** (ZIP method 93) is read and written, after v0.1.0: a decoder for any frame the reference produces (except dictionaries), and an encoder for levels 1–19 ported from the reference implementation, whose output is within about 1% of libzstd's. `add_file`, `add_string` and `add_bytes` take `method=zip_method_zstd`, and `zipf c|a --zstd -N`. Python 3.14's `zipfile` reads our archives and we read its.
 - **Note:** fpm leaves out library modules that nothing `use`s. If the library ends up empty, macOS `ar` fails with "no archive members specified". The `zipf` app uses the library, so this no longer happens.
 
 ## Design decisions
 
 ### 1. Pure Fortran codecs
 We write CRC-32, DEFLATE decompression (inflate) and DEFLATE compression ourselves. Methods 0 and 8 cover nearly every real ZIP file.
+
+Zstandard (method 93) was added later, ported from the reference implementation (https://github.com/facebook/zstd, BSD license, kept in `LICENSE-zstd`). Its format is the same as a standalone `.zst` frame, so the codec works on plain streams too. Brotli was considered first. It has no ZIP method number, so archives using it would open in no other tool, and it ships a 120 KiB static dictionary, so it was rejected. Zstandard has a registered method, Python 3.14 writes it, and it compresses better than deflate at about the same write speed.
 
 ### 2. Byte-level I/O
 - Files are opened with `access='stream', form='unformatted'` and read into `integer(int8)` buffers.
@@ -136,6 +139,14 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_huffman` | DEFLATE tables shared by both codecs; length-limited Huffman code construction |
 | `zip_deflate` | LZ77 with hash chains (4-byte multiplicative hash, zlib's level table, greedy or lazy matching), stored, fixed or dynamic blocks, levels 0–9 |
+| `zip_xxhash64` | XXH64, for Zstandard's content checksum, with no 64-bit overflow (standard Fortran has no wrap-around arithmetic) |
+| `zip_zstd_tables` | Zstandard constants: block and window limits, literal-length, match-length and offset code tables, predefined distributions |
+| `zip_fse` | Finite State Entropy (tANS) tables: read and write normalized counts, normalize a histogram, build decoding and encoding tables |
+| `zip_zstd_decode` | Streaming Zstandard decoder (RFC 8878): frames, skippable frames, raw, RLE and compressed blocks, Huffman literals, FSE sequences, checksum |
+| `zip_zstd_match` | Zstandard level parameters (the reference's tables), the window and its hash tables, sequence storage, and the `fast`, `dfast`, `greedy`, `lazy` and `lazy2` parsers |
+| `zip_zstd_opt` | Optimal parser for levels 16–19 (`btopt`, `btultra`, `btultra2`): binary-tree match finder and price model |
+| `zip_zstd_split` | Block pre-splitting where the data's statistics change (byte-pair fingerprints of 8 KiB chunks) |
+| `zip_zstd_encode` | Zstandard frame writer: blocks, Huffman literals (1 or 4 streams, new or repeated table), FSE sequence tables chosen by cost, raw/RLE fallback |
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
 | `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
@@ -238,16 +249,22 @@ Options:
 | `test` | `fpm test` with debug flags |
 | `test-release` | `fpm test --profile release` |
 | `fixtures` | Regenerate the fixture archives with Python (`pixi run -e py fixtures`) |
-| `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per level, a forced-ZIP64 archive and a 70,000-entry archive. `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present) and compares sizes with zlib. Python also writes archives (comments, extra field, data descriptors, ZIP64) that zip-fortran then modifies (remove, rename, extract and remove, add) and Python checks. Reading Python-written archives is covered by the committed fixtures |
+| `interop` | `pixi run -e py interop`: `example/interop_write.f90` writes an archive per deflate level, Zstandard archives at levels 1, 3, 9 and 19, a forced-ZIP64 archive and a 70,000-entry archive. `test/interop/check_interop.py` checks them with `zipfile` (and `unzip -t` if present, for deflate) and compares sizes with zlib (within 10%) and libzstd (within 3%). Python also writes archives (comments, extra field, data descriptors, ZIP64, Zstandard) that zip-fortran then modifies (remove, rename, extract and remove, add) and Python checks. Reading Python-written archives is covered by the committed fixtures |
 | `interop-large` | `interop` plus a ZIP64 archive over 4 GiB, with an entry past the 4 GiB offset (about 4.5 GB of disk, about 30 s) |
 | `test-large` | `test-release` plus the opt-in over-4-GiB ZIP64 round trip (`ZIP_LARGE_TESTS=1`; about 4.5 GB of disk, about 20 s) |
-| `bench` | `pixi run -e py bench`: `example/bench.f90` times CRC-32, writing, testing and extracting a 40 MB corpus at levels 1, 6 and 9. `test/bench/bench.py` builds the corpus in `build/tmp/bench` and compares the results with Python's zlib and `zipfile`, and with Info-ZIP `zip`/`unzip` if present |
+| `bench` | `pixi run -e py bench`: `example/bench.f90` times CRC-32, writing, testing and extracting a 40 MB corpus at deflate levels 1, 6 and 9 and Zstandard levels 1, 3, 9 and 19. `test/bench/bench.py` builds the corpus in `build/tmp/bench` and compares the results with Python's zlib, `compression.zstd` and `zipfile`, and with Info-ZIP `zip`/`unzip` if present |
 | `docs` | `pixi run -e docs docs`: FORD API documentation from `ford.md` into `build/doc` |
 
 ### Test suites (`test/`)
 - **CRC-32:** known values (`"123456789"` gives `CBF43926`) and empty input.
 - **Inflate:** RFC 1951 cases (stored, fixed and dynamic blocks), plus invalid streams.
 - **Deflate round-trip:** random data, highly repetitive data, incompressible data, 0 bytes, 1 byte, and sizes near the window size, at every level from 0 to 9.
+- **Zstandard** (`test/test_zstd.f90`):
+  - XXH64 vectors computed with the reference `xxhash.h`, and hashing in pieces.
+  - The decoder on frames made by libzstd (committed under `test/fixtures/zstd/`): levels 1 and 19, the smallest window, raw and RLE blocks, no content size, several frames with a skippable one.
+  - Damaged frames with their specific errors (checksum, magic, reserved bit, dictionary, huge window, truncation), every truncation, and every byte changed three ways.
+  - Encoder round trips at every level on text, random and mixed data, short periods, 0–40 byte inputs, a stream of unknown size longer than the window buffer, and the content-size and level errors.
+  - Archives: Python-written method-93 entries (`zstd.zip`), writing at levels 0–19, the stored fallback, method and level errors, and fuzzing of `small_zstd.zip`.
 - **Format:** parsing and serializing each record type, including ZIP64 extra fields.
 - **Reading committed fixtures:**
   - stored and deflated entries
@@ -287,6 +304,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-la
 | **4** ✅ | ZIP64 read and write | Round-trip of an entry over 4 GB and of more than 65,535 entries |
 | **5** ✅ | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
 | **6** ✅ | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
+| **7** ✅ | Zstandard (method 93): XXH64, FSE, decoder, encoder levels 1–19 (fast to optimal parsing), block pre-splitting, archive and CLI support | Decodes every libzstd frame in the fixtures; Python's `zipfile` reads our output; sizes within 3% of libzstd (measured: within 0.5%) |
 
 Phases 2 and 3 are the bulk of the work and the riskiest: they are the
 hand-written compression code. Build them test-first against the RFC 1951 cases and Python output.
@@ -296,6 +314,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 - Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes about 0.85× the time of Python's zlib, at about 710–780 MB/s. Before tuning it was 2.2×.
 - CRC-32 above 1 GB/s with table lookups at `-O3`. Measured: about 3 GB/s with slicing-by-8, and about 6 GB/s with slicing-by-16, which made reading about 8% faster. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
 - Deflate within about 10% of zlib's compressed size. Measured: 0.5–1.6% *smaller* than zlib at levels 1, 6 and 9, since the 4-byte hash. Compression runs at 153, 55 and 30 MB/s at levels 1, 6 and 9: about zlib's speed at level 1 and about 1.6× faster at levels 6 and 9. Before tuning it took 1.45–1.8× zlib's time.
+- Zstandard (Phase 7): sizes within 0.3% of libzstd's at levels 1, 3, 9 and 19 on the benchmark corpus. Writing runs at 326, 224, 56 and 3.0 MB/s at levels 1, 3, 9 and 19: about half libzstd's speed at levels 1–9 and the same at level 19. Reading runs at 590–670 MB/s, a third to a half of libzstd's speed. Memory follows the level's window: up to 8 MiB of window, two buffers' worth, plus tables of up to 2^24 entries at level 19. Inputs of known size (always, in archives) shrink the window and tables to fit.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
 
@@ -313,6 +332,8 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 | Incompressible entries | Stored, never larger than the input |
 | ZIP64 | Automatic, only where needed (like Info-ZIP and Python); `force_zip64` for readers or tests that want it. The ZIP64 end record is looked for where the locator says, then where it must be if data was prepended. |
 | Modifying archives | Always a full rewrite to a new file plus a safe replace, never in place, so a failure can't damage the original (Phase 5). Edits take effect in memory at once; added data is staged in a separate file. |
+| Zstandard design | A port of the reference (its `dev` branch, version 1.6, November 2026): its level tables, strategies (`btlazy2` runs as `lazy2` on hash chains; the row-based match finder is not ported), cost-based choice of FSE tables and Huffman repeat, and the block pre-splitter. Not ported: the post-splitter, long-distance matching, dictionaries, negative levels, levels 20–22, multithreading. Frames in archives carry the content size and no checksum (ZIP has its CRC-32) |
+| Zstandard reading limits | Windows up to 128 MiB, the reference decoder's default; larger is `ZIP_ERR_UNSUPPORTED`. The declared size may be at most 32768 times the compressed size (a 128 KiB RLE block in 4 bytes), checked before extraction like deflate's 1032 |
 | Central directory size | Read into memory whole, so limited to 2 GiB (over 30 million entries); larger is `ZIP_ERR_UNSUPPORTED` |
 
 ## References
@@ -321,6 +342,9 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 - [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951): DEFLATE compressed data format
 - Mark Adler's `puff.c`: a small, readable reference inflate implementation
 - Python `zipfile`: the interoperability reference
+- [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878): Zstandard compression and the `application/zstd` media type
+- The Zstandard reference implementation, https://github.com/facebook/zstd (`lib/compress`, `lib/decompress`, `lib/common`), and its `doc/zstd_compression_format.md`
+- The XXH64 specification, https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
 
 ## Implementation notes
 
@@ -370,6 +394,15 @@ Lessons from implementation that aren't obvious from the code:
     - `-flto` and `-mcpu=native` (no gain or slightly slower).
     - Slicing-by-32 for CRC (about 40% slower than slicing-by-16: 32 table addresses don't fit in ARM64's registers, so the compiler spills to the stack).
   - The match search is about 85% of compression time, mostly the hash-chain walk itself, not the byte comparisons.
+- **Zstandard lessons** (Phase 7):
+  - **Assumed-shape dummies need `contiguous` in hot code.** Without it, `transfer(win(i:i+7), 0_int64)` on a `win(0:)` dummy made gfortran pack the slice into a heap temporary on every call: malloc, free and `internal_pack` took most of the time. Declaring the window (and hash tables) `contiguous` made levels 1–9 four to five times faster.
+  - **The `transfer` + `memcpy` trap again.** Even on contiguous arrays, `transfer` of an 8-byte slice compiled to a `memcpy` call in the encoder's `read64` and the decoder's `load64`. Copying through a fixed `integer(int8) :: b8(8)` first gave one load: +28% at level 1, about +20% reading.
+  - **Internal procedures in a big host are not inlined.** The bit writer as an internal procedure of `zstd_compress` kept its accumulator in the host's frame. As module-level `pure` procedures on a small `bit_writer` type, called from module-level loops (`huf_encode`, `seq_encode`), it stays in registers and flushes 8 bytes at a time: level 1 went from 161 to 303 MB/s.
+  - **Signed overflow:** XXH64 and the hashes need wrap-around multiplication, which standard Fortran doesn't have. XXH64 builds 64-bit products from 16- and 32-bit pieces. The match finders' hashes multiply a 32-bit value by an odd constant below 2^31, so the product fits in 63 bits.
+  - **`merge` evaluates both arguments.** `merge(m_len(k - 1) + 1, min_match, k > 0)` read `m_len(-1)`, which `-fcheck=all` caught. Use an `if`.
+  - **Table slots follow positions modulo the table size.** When the window slides, the hash-chain and binary-tree tables are rotated (`cshift`) by the shift, so each position keeps its slot. Without that, chains led to wrong (but still valid and checked) candidates after a slide, and the tree would lose its order.
+  - **Old-decoder compatibility:** a compressed block must not be the first one of a frame if it is RLE, and an FSE table description followed by fewer than 4 bytes of bit stream is stored instead (decoders before 1.3.4 reject both). The reference does the same.
+  - **Validation:** besides the test suite, the decoder was checked on 135 streams made by the `zstd` 1.5.7 command (levels 1–22, `--fast`, `--long`, small blocks, no content size, concatenated frames). The encoder's output was checked with that command at every level, including a 17 MB stream of unknown size at levels 1, 5, 12, 16 and 19, so that the window slides with every strategy.
 - **Profiling on macOS:** `sample PID SECONDS -f out.txt` on the binary itself, started from `pixi run bash -c '...'` so the pixi wrapper isn't what gets sampled. The "Sort by top of stack" section is the useful part.
 - **Scratch files live in `build/tmp`**, not `test/tmp`: fpm compiles every `.f90` under `test/`, so an extracted source file there broke the build.
 - **FORD needs `dot -c` in the pixi env.** Conda's graphviz registers its layout plugins in a post-link script that pixi doesn't run, so the `docs` task runs `dot -c` first. FORD also reads `word:` at the start of a doc comment as a metadata key.

@@ -10,14 +10,16 @@ Run from the repository root with:  pixi run -e py interop
 3. Checks that Python's zipfile reads every archive, every CRC matches and
    every entry has the expected contents, name, type and method.
 4. Compares the compressed size of each level with zlib at the same level:
-   the total must be within 10 percent.
+   the total must be within 10 percent. Does the same for the Zstandard
+   archives zstd1.zip .. zstd19.zip against libzstd (Python's
+   compression.zstd), within 3 percent.
 5. Writes archives with Python (entry comments, an extra field, CP437
-   names, data descriptors, ZIP64), has zip-fortran modify them in place
+   names, data descriptors, ZIP64, Zstandard), has zip-fortran modify them in place
    (remove, rename, extract and remove, add) and checks the result.
 6. Runs every zipf command and checks its effect with Python.
 
 With ZIP_LARGE_TESTS=1 it also writes and checks large.zip: entries over
-4 GiB, stored and deflated, and an entry at an offset past 4 GiB (about
+4 GiB, stored, deflated and Zstandard, and an entry at an offset past 4 GiB (about
 4.5 GB of disk).
 
 Exits with status 1 if any check fails.
@@ -32,9 +34,12 @@ import subprocess
 import sys
 import zipfile
 import zlib
+from compression import zstd
 
 OUT = pathlib.Path("build/tmp/interop")
 TOLERANCE = 1.10
+ZSTD_TOLERANCE = 1.03
+ZSTD_LEVELS = (1, 3, 9, 19)
 UTF8_NAME = "extras/naïve café.txt"
 
 failures = []
@@ -81,9 +86,16 @@ def zlib_size(data, level):
     return len(c.compress(data) + c.flush())
 
 
-def check_level(level, files, path=None):
+def zstd_size(data, level):
+    return len(zstd.compress(data, level))
+
+
+def check_level(level, files, path=None, method=zipfile.ZIP_DEFLATED):
+    """Check one archive of write_set; return (our size, the reference's size)."""
+    is_zstd = method == zipfile.ZIP_ZSTANDARD
     if path is None:
-        path = OUT / f"level{level}.zip"
+        path = OUT / (f"zstd{level}.zip" if is_zstd else f"level{level}.zip")
+    label = "zstd level" if is_zstd else "level"
     with zipfile.ZipFile(path) as zf:
         bad = zf.testzip()
         if bad is not None:
@@ -94,7 +106,7 @@ def check_level(level, files, path=None):
         if names != expected:
             fail(f"{path}: names {names[:5]}... differ from {expected[:5]}...")
             return None
-        if zf.comment != f"zip-fortran interop, level {level}".encode():
+        if zf.comment != f"zip-fortran interop, {label} {level}".encode():
             fail(f"{path}: comment {zf.comment!r}")
         ours = theirs = 0
         for name in files:
@@ -108,9 +120,12 @@ def check_level(level, files, path=None):
                 fail(f"{path}: stored {name} has compress_size {info.compress_size}")
             if level > 0 and info.compress_size > len(data):
                 fail(f"{path}: {name} grew ({info.compress_size} > {len(data)})")
+            if level > 0 and info.compress_type not in (method, zipfile.ZIP_STORED):
+                fail(f"{path}: {name} has method {info.compress_type}")
             if level > 0 and len(data) > 0:
                 ours += info.compress_size
-                theirs += min(zlib_size(data, level), len(data))
+                ref = zstd_size(data, level) if is_zstd else zlib_size(data, level)
+                theirs += min(ref, len(data))
         d = zf.getinfo("extras/")
         if not d.is_dir():
             fail(f"{path}: extras/ is not a directory")
@@ -123,7 +138,7 @@ def check_level(level, files, path=None):
         mode = zf.getinfo(files[0]).external_attr >> 16
         if mode != 0o100644:
             fail(f"{path}: Unix mode {oct(mode)}")
-    if shutil.which("unzip"):
+    if shutil.which("unzip") and not is_zstd:   # Info-ZIP's unzip 6.00 predates Zstandard
         r = subprocess.run(["unzip", "-tqq", str(path)], capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
@@ -185,13 +200,14 @@ EXTRA = b"UT\x05\x00\x01\x00\x00\x00\x60"   # extended timestamp (0x5455)
 def make_modify_bases():
     """Python-written archives for --modify, one per flavour."""
     bases = {}
-    for flavour in ("plain", "descriptor", "zip64"):
+    for flavour in ("plain", "descriptor", "zip64", "zstd"):
         stream = Unseekable() if flavour == "descriptor" else io.BytesIO()
         saved = zipfile.ZIP64_LIMIT
-        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+        method = zipfile.ZIP_ZSTANDARD if flavour == "zstd" else zipfile.ZIP_DEFLATED
+        with zipfile.ZipFile(stream, "w", method) as zf:
             for name, data, comment in MODIFY_BASE:
                 zi = zipfile.ZipInfo(name, (2024, 5, 6, 7, 8, 10))
-                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.compress_type = method
                 zi.comment = comment
                 zi.extra = EXTRA
                 with zf.open(zi, "w", force_zip64=(flavour == "zip64")) as f:
@@ -236,7 +252,7 @@ def check_modified(path, flavour):
                 fail(f"{path}: date of {name}")
         if not zf.getinfo("added_dir/").is_dir():
             fail(f"{path}: added_dir/ is not a directory")
-    if shutil.which("unzip"):
+    if shutil.which("unzip") and flavour != "zstd":
         r = subprocess.run(["unzip", "-tqq", str(path)], capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
@@ -280,6 +296,17 @@ def check_cli(fpm, files):
             fail("zipf a -0: not stored")
         elif zf.read("renamed.bin") != pathlib.Path(some[1]).read_bytes():
             fail("zipf r: contents")
+    zarc = (OUT / "cli_zstd.zip").as_posix()
+    zipf(fpm, "c", zarc, "--zstd", "-19", *some)
+    with zipfile.ZipFile(zarc) as zf:
+        if zf.namelist() != some or zf.testzip() is not None:
+            fail(f"zipf c --zstd: {zf.namelist()}")
+        elif not any(i.compress_type == zipfile.ZIP_ZSTANDARD for i in zf.infolist()):
+            fail("zipf c --zstd: no Zstandard entry")
+    if "Zstd" not in zipf(fpm, "l", zarc).stdout.decode():
+        fail("zipf l: Zstandard entries not listed as Zstd")
+    if zipf(fpm, "c", zarc, "--zstd", "-20", some[0], ok=False).returncode != 1:
+        fail("zipf c --zstd -20 should exit 1")
     if zipf(fpm, "d", arc, "no-such-entry", ok=False).returncode != 1:
         fail("zipf d of a missing entry should exit 1")
     if zipf(fpm, "bogus", arc, ok=False).returncode != 2:
@@ -297,22 +324,20 @@ def check_large(fpm):
     big = 4 * 1024**3 + 12345
     with zipfile.ZipFile(path) as zf:
         infos = zf.infolist()
-        if [i.filename for i in infos] != ["stored.bin", "deflated.bin", "after.txt"]:
+        if [i.filename for i in infos] != ["stored.bin", "deflated.bin", "zstd.bin", "after.txt"]:
             fail(f"{path}: names")
             return
         if infos[0].file_size != big or infos[0].compress_size != big:
             fail(f"{path}: stored sizes")
         if infos[1].file_size != big or infos[2].header_offset <= 2**32:
             fail(f"{path}: deflated size or offset")
+        if infos[2].file_size != big or infos[2].compress_type != zipfile.ZIP_ZSTANDARD:
+            fail(f"{path}: zstd size or method")
         bad = zf.testzip()
         if bad is not None:
             fail(f"{path}: bad CRC or data in {bad}")
         if zf.read("after.txt") != b"after\n":
             fail(f"{path}: after.txt")
-    if shutil.which("unzip"):
-        r = subprocess.run(["unzip", "-tqq", str(path)], capture_output=True, text=True)
-        if r.returncode != 0:
-            fail(f"{path}: unzip -t: {r.stdout}{r.stderr}")
     path.unlink()
     print("large.zip (over 4 GiB): checked")
 
@@ -340,6 +365,17 @@ def main():
         if ratio > TOLERANCE:
             fail(f"level {level}: {ratio:.3f} times zlib's size (limit {TOLERANCE})")
 
+    print(f"\n{'zstd':>5} {'zip-fortran':>12} {'libzstd':>12} {'ratio':>7}")
+    for level in ZSTD_LEVELS:
+        sizes = check_level(level, files, method=zipfile.ZIP_ZSTANDARD)
+        if sizes is None:
+            continue
+        ours, theirs = sizes
+        ratio = ours / theirs
+        print(f"{level:>5} {ours:>12} {theirs:>12} {ratio:>7.3f}")
+        if ratio > ZSTD_TOLERANCE:
+            fail(f"zstd level {level}: {ratio:.3f} times libzstd's size (limit {ZSTD_TOLERANCE})")
+
     check_zip64(files)
     check_many()
     print("zip64.zip (forced ZIP64) and many.zip (70000 entries): checked")
@@ -347,7 +383,7 @@ def main():
         subprocess.run([fpm, "run", "--profile", "release", "--example", "interop_write", "--",
                         "--modify", path.as_posix()], check=True)
         check_modified(path, flavour)
-    print("Python archives modified by zip-fortran (plain, data descriptors, ZIP64): checked")
+    print("Python archives modified by zip-fortran (plain, data descriptors, ZIP64, Zstandard): checked")
     check_cli(fpm, files)
     if os.environ.get("ZIP_LARGE_TESTS") == "1":
         check_large(fpm)

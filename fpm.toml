@@ -6,7 +6,7 @@ maintainer = "jacobwilliams@users.noreply.github.com"
 copyright = "Copyright (c) 2026, Jacob Williams"
 description = "Read and write ZIP archives in pure modern Fortran"
 categories = ["io"]
-keywords = ["zip", "deflate", "compression", "archive"]
+keywords = ["zip", "deflate", "zstd", "zstandard", "compression", "archive"]
 
 [build]
 auto-executables = true
