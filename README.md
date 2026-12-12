@@ -134,9 +134,9 @@ These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV,
 | write, level 1  |     116 MB/s |      158 MB/s |  119 MB/s |
 | write, level 6  |      32 MB/s |       34 MB/s |   33 MB/s |
 | write, level 9  |      17 MB/s |       19 MB/s |   18 MB/s |
-| read (inflate + CRC), level 6 archive | 638 MB/s | 666 MB/s | 233 MB/s |
+| read (inflate + CRC), level 6 archive | 769 MB/s | 662 MB/s | 231 MB/s |
 
-At the default level 6, compression and decompression are both within about 5% of zlib's speed. At levels 1 and 9, compression takes about 1.35× and 1.1× zlib's time, and decompression is within about 15%. Compressed sizes are within 0.01% of zlib's. 
+Decompression is about 15% faster than Python's zlib at every level. Compression takes about 1.05–1.1× zlib's time at levels 6 and 9, and about 1.3× at level 1. Compressed sizes are within 0.01% of zlib's. 
 
 ## Limitations
 

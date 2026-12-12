@@ -276,6 +276,7 @@ contains
             type(huffman), intent(in) :: lc  !! literal/length code
             type(huffman), intent(in) :: dc  !! distance code
             integer :: length, d, k, s, src, e, n
+            integer(int64) :: w8
             do
                 if (bitcnt < max_bits) call need(max_bits)
                 e = lc%op(int(iand(bitbuf, int(fast_size - 1, int64))))
@@ -318,7 +319,18 @@ contains
                     end if
                     s = int(iand(total, win_mask))
                     src = int(iand(total - d, win_mask))
-                    if (s + length <= win_size .and. src + length <= win_size) then
+                    if (d >= 8 .and. s + length + 8 <= win_size .and. src + length + 8 <= win_size) then
+                        ! Copy 8 bytes at a time. With d >= 8 every byte read was
+                        ! written before, even when the ranges overlap. The last
+                        ! chunk may write up to 7 bytes past the match, into
+                        ! window slots holding the oldest data, which is neither
+                        ! unflushed nor within max_dist.
+                        do k = 0, length - 1, 8
+                            w8 = transfer(win(src + k:src + k + 7), 0_int64)
+                            win(s + k:s + k + 7) = transfer(w8, win(0:7))
+                        end do
+                        total = total + length
+                    else if (s + length <= win_size .and. src + length <= win_size) then
                         ! No wrap-around: index directly. (Copying forward byte by
                         ! byte also handles overlapping runs; a slice assignment
                         ! would go through a temporary.)
