@@ -27,6 +27,10 @@ module zip_inflate
     integer(int64), parameter :: win_mask = win_size - 1
     integer, parameter :: max_dist = 32768                 !! largest back-reference distance
     integer, parameter :: in_chunk = 65536                 !! input read size
+    !> Kinds of combined (`op`) table entries, stored in bits 24 and up.
+    integer, parameter :: op_literal = 0, op_base = 1, op_end = 2, op_invalid = 3
+    !> Tables to build with `build`: plain symbols only, literal/length, distance.
+    integer, parameter :: code_plain = 0, code_litlen = 1, code_dist = 2
     !> True on little-endian machines, where 8 input bytes can be loaded at once.
     logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
 
@@ -36,6 +40,10 @@ module zip_inflate
         !> Lookup by the next fast_bits input bits (bit-reversed): symbol*16 + length,
         !> or 0 if the code is longer than fast_bits or the bit pattern is invalid.
         integer(int32) :: fast(0:fast_size - 1) = 0
+        !> Literal/length and distance codes only: the same lookup giving a
+        !> combined entry, kind*2**24 + value*2**8 + extra_bits*16 + length
+        !> (see `op_entry`), or 0 if the code is longer than fast_bits.
+        integer(int32) :: op(0:fast_size - 1) = 0
         integer :: count(0:max_bits) = 0       !! number of codes of each length
         integer :: symbol(0:287) = 0           !! symbols ordered by code
     end type huffman
@@ -104,7 +112,7 @@ contains
             if (err%ok()) call err%set(ZIP_ERR_FORMAT, 'invalid deflate data: '//message)
         end subroutine fail
 
-        !> Ensure at least n bits are buffered (n <= 32). The buffer is topped
+        !> Ensure at least n bits are buffered (n <= 56). The buffer is topped
         !> up to at least 57 bits at a time, so most calls return at once.
         !> Past the end of the input, zero bits are supplied but counted in
         !> `padded`, so that consuming them can be detected as truncation.
@@ -267,42 +275,42 @@ contains
         subroutine codes_block(lc, dc)
             type(huffman), intent(in) :: lc  !! literal/length code
             type(huffman), intent(in) :: dc  !! distance code
-            integer :: sym, length, dsym, d, k, s, src, e
+            integer :: length, d, k, s, src, e, n
             do
-                ! Fast path for codes of up to fast_bits bits, inlined here.
                 if (bitcnt < max_bits) call need(max_bits)
-                e = lc%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
+                e = lc%op(int(iand(bitbuf, int(fast_size - 1, int64))))
                 if (e /= 0) then
                     call drop(iand(e, 15))
-                    sym = shiftr(e, 4)
                 else
-                    sym = decode(lc)
+                    e = op_entry(decode(lc), code_litlen)
                 end if
                 if (failed) return
-                if (sym < 256) then
-                    call put_byte(sym)
-                else if (sym == 256) then
+                if (e < shiftl(op_base, 24)) then
+                    call put_byte(iand(shiftr(e, 8), 255))
+                else if (e >= shiftl(op_end, 24)) then
+                    if (e >= shiftl(op_invalid, 24)) call fail('invalid length symbol')
                     return
                 else
-                    if (sym > 285) then
-                        call fail('invalid length symbol')
-                        return
-                    end if
-                    length = len_base(sym) + getbits(len_extra(sym))
-                    if (bitcnt < max_bits) call need(max_bits)
-                    e = dc%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
+                    ! 33 bits cover the rest of the pair: the length's extra bits
+                    ! (up to 5), a distance code (15) and its extra bits (13).
+                    if (bitcnt < 33) call need(33)
+                    n = iand(shiftr(e, 4), 15)
+                    length = iand(shiftr(e, 8), 65535) + int(iand(bitbuf, shiftl(1_int64, n) - 1))
+                    call drop(n)
+                    e = dc%op(int(iand(bitbuf, int(fast_size - 1, int64))))
                     if (e /= 0) then
                         call drop(iand(e, 15))
-                        dsym = shiftr(e, 4)
                     else
-                        dsym = decode(dc)
+                        e = op_entry(decode(dc), code_dist)
                     end if
                     if (failed) return
-                    if (dsym > 29) then
+                    if (shiftr(e, 24) /= op_base) then
                         call fail('invalid distance symbol')
                         return
                     end if
-                    d = dist_base(dsym) + getbits(dist_extra(dsym))
+                    n = iand(shiftr(e, 4), 15)
+                    d = iand(shiftr(e, 8), 65535) + int(iand(bitbuf, shiftl(1_int64, n) - 1))
+                    call drop(n)
                     if (failed) return
                     if (d > total) then
                         call fail('distance too far back')
@@ -391,11 +399,11 @@ contains
                 call fail('no end-of-block code')
                 return
             end if
-            if (build(lit, lengths(0 : hlit - 1), .false.) /= 0) then
+            if (build(lit, lengths(0 : hlit - 1), .false., code_litlen) /= 0) then
                 call fail('invalid literal/length code')
                 return
             end if
-            if (build(dist, lengths(hlit : hlit + hdist - 1), .false.) /= 0) then
+            if (build(dist, lengths(hlit : hlit + hdist - 1), .false., code_dist) /= 0) then
                 call fail('invalid distance code')
                 return
             end if
@@ -409,10 +417,12 @@ contains
     !> are always rejected. Incomplete codes are rejected, except (as in zlib)
     !> a single code of length 1, or no codes at all for literal/length and
     !> distance codes (an unused code then fails when decoded).
-    integer function build(h, lengths, complete)
+    integer function build(h, lengths, complete, table)
         type(huffman), intent(out) :: h  !! the code
         integer, intent(in) :: lengths(0:)  !! code length of each symbol (0 = unused)
         logical, intent(in) :: complete  !! true for the code-length code, which must be complete
+        integer, intent(in), optional :: table  !! code_litlen or code_dist: also fill `h%op`
+        integer :: kind, entry
         integer :: offs(1:max_bits + 1), next(1:max_bits)
         integer :: s, l, left, code, r, i, c, n_codes
 
@@ -457,7 +467,10 @@ contains
             code = shiftl(code + h%count(l - 1), 1)
             next(l) = code
         end do
+        kind = code_plain
+        if (present(table)) kind = table
         h%fast = 0
+        h%op = 0
         do s = 0, size(lengths) - 1
             l = lengths(s)
             if (l == 0) cycle
@@ -472,9 +485,46 @@ contains
             do i = r, fast_size - 1, shiftl(1, l)
                 h%fast(i) = s * 16 + l
             end do
+            if (kind /= code_plain) then
+                entry = op_entry(s, kind) + l
+                do i = r, fast_size - 1, shiftl(1, l)
+                    h%op(i) = entry
+                end do
+            end if
         end do
         build = 0
     end function build
+
+    !> Combined table entry for symbol `sym` of a literal/length or distance
+    !> code, without the code length (bits 0-3, added by the caller):
+    !> kind*2**24 + value*2**8 + extra_bits*16. A literal's value is the byte,
+    !> a length's or distance's value is its base. Symbols that are not
+    !> valid (including -1, from a failed decode) give kind op_invalid.
+    pure integer(int32) function op_entry(sym, table)
+        integer, intent(in) :: sym  !! the decoded symbol
+        integer, intent(in) :: table  !! code_litlen or code_dist
+        integer :: kind, val, extra
+        kind = op_invalid
+        val = 0
+        extra = 0
+        if (table == code_litlen) then
+            if (sym >= 0 .and. sym < 256) then
+                kind = op_literal
+                val = sym
+            else if (sym == 256) then
+                kind = op_end
+            else if (sym >= 257 .and. sym <= 285) then
+                kind = op_base
+                val = len_base(sym)
+                extra = len_extra(sym)
+            end if
+        else if (sym >= 0 .and. sym <= 29) then
+            kind = op_base
+            val = dist_base(sym)
+            extra = dist_extra(sym)
+        end if
+        op_entry = shiftl(kind, 24) + shiftl(val, 8) + shiftl(extra, 4)
+    end function op_entry
 
     !> The fixed literal/length and distance codes of block type 1.
     subroutine build_fixed(lit, dist)
@@ -485,10 +535,10 @@ contains
         lengths(144:255) = 9
         lengths(256:279) = 7
         lengths(280:287) = 8
-        status = build(lit, lengths, .false.)
+        status = build(lit, lengths, .false., code_litlen)
         ! All 32 distance codes (30 and 31 are invalid if used), so the code is complete.
         lengths(0:31) = 5
-        status = build(dist, lengths(0:31), .false.)
+        status = build(dist, lengths(0:31), .false., code_dist)
     end subroutine build_fixed
 
 end module zip_inflate

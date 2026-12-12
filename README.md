@@ -134,7 +134,7 @@ These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV,
 | write, level 1  |     116 MB/s |      158 MB/s |  119 MB/s |
 | write, level 6  |      32 MB/s |       34 MB/s |   33 MB/s |
 | write, level 9  |      17 MB/s |       19 MB/s |   18 MB/s |
-| read (inflate + CRC), level 6 archive | 611 MB/s | 637 MB/s | 220 MB/s |
+| read (inflate + CRC), level 6 archive | 638 MB/s | 666 MB/s | 233 MB/s |
 | CRC-32          |    6070 MB/s |    30000 MB/s |        – |
 
 At the default level 6, compression and decompression are both within about 5% of zlib's speed. At levels 1 and 9, compression takes about 1.35× and 1.1× zlib's time, and decompression is within about 15%. Compressed sizes are within 0.01% of zlib's. zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.

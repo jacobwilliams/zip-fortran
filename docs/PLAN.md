@@ -293,7 +293,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 ## Performance targets
 
-- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.05–1.2× zlib's time, about 600 MB/s. Before tuning it was 2.2×.
+- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.04–1.15× zlib's time, about 530–640 MB/s. Before tuning it was 2.2×.
 - CRC-32 above 1 GB/s with table lookups at `-O3`. Measured: about 3 GB/s with slicing-by-8, and about 6 GB/s with slicing-by-16, which made reading about 8% faster. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
 - Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes 1.35×, 1.05× and 1.1× zlib's time at levels 1, 6 and 9 (116, 32 and 17 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
@@ -353,6 +353,7 @@ Lessons from implementation that aren't obvious from the code:
     - Its loop needs only `cur > limit`: +5%.
     - Checking both end bytes with one 16-bit load: +10% at levels 6 and 9, but −6% at level 1. It was kept because level 6 is the default.
     - These changes leave the compressed output byte-for-byte identical.
+    - Inflate's combined table (as in zlib): literal/length and distance codes get a second fast table, `op`, whose entries pack kind, base value, extra-bit count and code length, so a length or distance takes one lookup and one mask: +3–4%. Asking for 48 bits at the top of every symbol (enough for a whole length/distance pair) made it 7% *slower*, because the out-of-line refill then ran after almost every literal. Asking for 15 bits per symbol, and topping up to 33 only for a pair, gives the gain.
   - Didn't help:
     - `-flto` and `-mcpu=native` (no gain or slightly slower).
     - Slicing-by-32 for CRC (about 40% slower than slicing-by-16: 32 table addresses don't fit in ARM64's registers, so the compiler spills to the stack).
