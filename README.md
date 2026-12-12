@@ -89,7 +89,7 @@ call z%close(stat=ist)                                 ! the file appears only n
 
 The method is deflate unless `method=zip_method_zstd` is given. Deflate levels are 1–9 (default 6); Zstandard levels are 1–19 (default 3, as in the `zstd` tool). Level 0 stores the data uncompressed, whatever the method. If compression would make an entry larger, it is stored instead.
 
-Choosing between them (see [Performance](#performance)): Zstandard level 3 writes about four times as fast as deflate level 6, with output about the same size. Zstandard level 19 writes slowly but is 9–15% smaller than deflate level 9. zip-fortran reads Zstandard entries a little more slowly than deflated ones. Use deflate when the archive must open in older tools: Info-ZIP's `unzip` 6.00, for example, cannot extract Zstandard entries.
+Choosing between them (see [Performance](#performance)): Zstandard level 3 writes about four times as fast as deflate level 6, with output about the same size. Zstandard level 19 writes slowly but is 9–15% smaller than deflate level 9. zip-fortran reads Zstandard entries about as fast as deflated ones (level 1) or up to a quarter faster (levels 3–19). Use deflate when the archive must open in older tools: Info-ZIP's `unzip` 6.00, for example, cannot extract Zstandard entries.
 
 ### Modifying
 
@@ -151,20 +151,20 @@ Zstandard:
 
 | operation                 | zip-fortran | [libzstd](https://github.com/facebook/zstd) (Python) |
 |---------------------------|------------:|--------------:|
-| write, level 1            |    326 MB/s |      627 MB/s |
-| write, level 3            |    224 MB/s |      435 MB/s |
-| write, level 9            |     56 MB/s |      103 MB/s |
-| write, level 19           |    3.0 MB/s |      3.1 MB/s |
-| read, level 1 archive     |    592 MB/s |     1894 MB/s |
-| read, level 3 archive     |    616 MB/s |     1669 MB/s |
-| read, level 9 archive     |    613 MB/s |     1832 MB/s |
-| read, level 19 archive    |    674 MB/s |     1532 MB/s |
+| write, level 1            |    329 MB/s |      649 MB/s |
+| write, level 3            |    224 MB/s |      442 MB/s |
+| write, level 9            |     53 MB/s |      101 MB/s |
+| write, level 19           |    2.6 MB/s |      3.3 MB/s |
+| read, level 1 archive     |    701 MB/s |     1888 MB/s |
+| read, level 3 archive     |    871 MB/s |     1683 MB/s |
+| read, level 9 archive     |    910 MB/s |     1806 MB/s |
+| read, level 19 archive    |    933 MB/s |     1847 MB/s |
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
 Deflate decompression is about 8–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.91 MB vs zlib's 20.23 MB; level 6: 18.26 vs 18.40 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
-Zstandard compression runs at about half libzstd's speed at levels 1–9 and at the same speed at level 19. Output sizes match libzstd's one-shot compression to within 0.3% (level 1: 17.16 MB vs 17.11 MB; level 3: 17.23 vs 17.19 MB; level 9: 16.66 vs 16.68 MB; level 19: 15.50 vs 15.50 MB). Decompression runs at a third to a half of libzstd's speed, and a little slower than our inflate. libzstd's hand-tuned C uses SIMD, prefetching and a faster match finder for levels 5–15.
+Zstandard compression runs at about half libzstd's speed at levels 1–9 and at about 80% of it at level 19. Output sizes match libzstd's to within 0.1% at levels 3–19 and are 4% smaller at level 1 (level 1: 17.16 MB vs 17.87 MB; level 3: 17.23 vs 17.22 MB; level 9: 16.66 vs 16.68 MB; level 19: 15.51 vs 15.51 MB). Decompression runs at 37% (level 1) to about half (levels 3–19) of libzstd's speed, as fast as our inflate or faster. libzstd's hand-tuned C uses SIMD, prefetching and a faster match finder for levels 5–15.
 
 ## Limitations
 

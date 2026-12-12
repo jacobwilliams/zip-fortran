@@ -21,7 +21,7 @@
 !> `zstd_decompress_block.c`, `huf_decompress.c`; https://github.com/facebook/zstd,
 !> BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates).
 module zip_zstd_decode
-    use zip_kinds, only: int8, int32, int64
+    use zip_kinds, only: int8, int16, int32, int64
     use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED
     use zip_stream, only: byte_source, byte_sink
     use zip_xxhash64, only: xxh64_state
@@ -50,16 +50,31 @@ module zip_zstd_decode
     integer, parameter :: kind_max_code(0:2) = [max_ll, max_of, max_ml]
     integer, parameter :: kind_max_log(0:2) = [ll_log_max, of_log_max, ml_log_max]
 
+    !> One state of a sequence decoding table, packed into 8 bytes so that
+    !> decoding a code touches one place in memory (as the reference's
+    !> `ZSTD_seqSymbol`).
+    type :: seq_entry
+        integer(int32) :: base = 0       !! the value's base (0 for offsets)
+        integer(int16) :: new_state = 0  !! base of the next state
+        integer(int8) :: nbits = 0       !! bits read for the next state
+        integer(int8) :: xbits = 0       !! the value's extra bits (offsets: the code)
+    end type seq_entry
+
     !> Decoding table for one kind of sequence code (literal length, match
-    !> length or offset): per state, the bits for the next state, the base
-    !> of the next state, and the value's base and number of extra bits.
+    !> length or offset).
     type :: seq_table
-        integer :: table_log = -1                       !! -1: no table yet in this frame
-        integer :: nbits(0:2**fse_max_log - 1) = 0
-        integer :: new_state(0:2**fse_max_log - 1) = 0
-        integer :: base(0:2**fse_max_log - 1) = 0
-        integer :: xbits(0:2**fse_max_log - 1) = 0
+        integer :: table_log = -1                     !! -1: no table yet in this frame
+        type(seq_entry) :: e(0:2**fse_max_log - 1)   !! the states
     end type seq_table
+
+    !> Largest number of bits the fast sequence loop reads between two
+    !> reloads of its 64-bit container: an offset's (at most 31) and a match
+    !> length's (16) extra bits, or a literal length's extra bits (16) and
+    !> the three state updates (9 + 9 + 8).
+    integer, parameter :: seq_bits_first = 47, seq_bits_second = 42
+    !> Bits a sequence can need in all: with this many unread, the fast loop
+    !> never reads before the stream's start.
+    integer, parameter :: seq_bits_max = 31 + 16 + 16 + 9 + 9 + 8
 
 contains
 
@@ -798,10 +813,8 @@ contains
         subroutine sequences_section(p0, n)
             integer, intent(in) :: p0  !! index of the section's first byte
             integer, intent(in) :: n  !! size of the section
-            integer :: nseq, p, modes, bitpos, i, used
-            integer :: lls, ofs, mls, ll, ml, ofc, lpos, block_end
-            integer(int64) :: ofv, off
-            logical :: over
+            integer :: nseq, p, modes, bitpos, used, block_end
+            character(len=:), allocatable :: msg
 
             if (n < 1) then
                 call fail('missing sequences section')
@@ -858,78 +871,9 @@ contains
             ! The bit stream fills the rest of the block.
             call stream_start(p, p0 + n - p, bitpos)
             if (failed) return
-            over = .false.
-            lls = read_bits(inbuf, p, bitpos, ll_t%table_log, over)
-            ofs = read_bits(inbuf, p, bitpos, of_t%table_log, over)
-            mls = read_bits(inbuf, p, bitpos, ml_t%table_log, over)
-            lpos = 0
-            do i = 1, nseq
-                ofc = of_t%xbits(ofs)
-                ofv = shiftl(1_int64, ofc) + read_bits(inbuf, p, bitpos, ofc, over)
-                ml = ml_t%base(mls) + read_bits(inbuf, p, bitpos, ml_t%xbits(mls), over)
-                ll = ll_t%base(lls) + read_bits(inbuf, p, bitpos, ll_t%xbits(lls), over)
-                ! Repeat offsets (RFC 8878, 3.1.2.5).
-                if (ofv > 3) then
-                    off = ofv - 3
-                    rep(3) = rep(2)
-                    rep(2) = rep(1)
-                    rep(1) = off
-                else
-                    if (ll == 0) ofv = ofv + 1
-                    select case (int(ofv))
-                    case (1)
-                        off = rep(1)
-                    case (2)
-                        off = rep(2)
-                        rep(2) = rep(1)
-                        rep(1) = off
-                    case (3)
-                        off = rep(3)
-                        rep(3) = rep(2)
-                        rep(2) = rep(1)
-                        rep(1) = off
-                    case default
-                        off = rep(1) - 1
-                        if (off == 0) then
-                            call fail('repeat offset of zero')
-                            return
-                        end if
-                        rep(3) = rep(2)
-                        rep(2) = rep(1)
-                        rep(1) = off
-                    end select
-                end if
-                if (i < nseq) then
-                    lls = ll_t%new_state(lls) + read_bits(inbuf, p, bitpos, ll_t%nbits(lls), over)
-                    mls = ml_t%new_state(mls) + read_bits(inbuf, p, bitpos, ml_t%nbits(mls), over)
-                    ofs = of_t%new_state(ofs) + read_bits(inbuf, p, bitpos, of_t%nbits(ofs), over)
-                end if
-                if (over) then
-                    call fail('sequence bit stream overrun')
-                    return
-                end if
-                ! Execute: literals, then the match.
-                if (ll > nlit - lpos) then
-                    call fail('sequence uses more literals than the block has')
-                    return
-                end if
-                if (op + ll + ml > block_end) then
-                    call fail('block output larger than the maximum block size')
-                    return
-                end if
-                call copy_literals(lpos + 1, ll, block_end)
-                lpos = lpos + ll
-                if (off > op - fstart .or. off > window_size) then
-                    call fail('offset reaches before the start of the window')
-                    return
-                end if
-                call copy_match(int(off), ml)
-            end do
-            if (bitpos /= 0) then
-                call fail('sequence bit stream not fully used')
-                return
-            end if
-            call copy_literals(lpos + 1, nlit - lpos, block_end)
+            call execute_sequences(inbuf, p, bitpos, nseq, ll_t, of_t, ml_t, lits, nlit, &
+                                   out, op, fstart, window_size, block_end, rep, msg)
+            if (allocated(msg)) call fail(msg)
         end subroutine sequences_section
 
         !> Set up `t` for one sequence code kind from its mode, reading a
@@ -966,8 +910,8 @@ contains
                     return
                 end if
                 t%table_log = 0
-                t%nbits(0) = 0
-                t%new_state(0) = 0
+                t%e(0)%nbits = 0
+                t%e(0)%new_state = 0
                 call set_value(t, 0, sym, kind)
                 ok = .true.
             case (set_compressed)
@@ -1004,25 +948,161 @@ contains
             op = op + cnt
         end subroutine copy_literals
 
-        !> Append a match of length ml at distance d (1 <= d <= op - fstart).
-        subroutine copy_match(d, ml)
-            integer, intent(in) :: d  !! distance back
-            integer, intent(in) :: ml  !! match length
-            integer :: k, s, dd, first
-            integer(int8) :: b8(8)
+    end subroutine zstd_decompress
+
+    !> Decode the sequences of a block from the backward bit stream at
+    !> inbuf(p0:), whose unread bits are the lowest `bitpos`, and execute
+    !> them: each copies literals from `lits`, then a match from earlier
+    !> output, to out(op:). The block's remaining literals follow.
+    !>
+    !> While enough bits remain, 8 bytes are loaded into a container that
+    !> serves several fields (two loads per sequence at most); the last
+    !> sequences of the stream read field by field with `read_bits`, which
+    !> detects an overrun. Copies move 8 bytes at a time and may write up
+    !> to 7 bytes past their end, into the next copy's place or the
+    !> buffer's padding. (Module level, with contiguous arrays, so that the
+    !> compiler keeps it all in registers.)
+    subroutine execute_sequences(inbuf, p0, bitpos, nseq, ll_t, of_t, ml_t, lits, nlit, &
+                                 out, op, fstart, window_size, block_end, rep, msg)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer (8 bytes of padding after the stream)
+        integer, intent(in) :: p0  !! index of the bit stream's first byte
+        integer, intent(inout) :: bitpos  !! bits of the stream still unread
+        integer, intent(in) :: nseq  !! number of sequences (at least 1)
+        type(seq_table), intent(in) :: ll_t, of_t, ml_t  !! literal length, offset and match length tables
+        integer(int8), intent(in), contiguous :: lits(:)  !! the block's literals (with padding)
+        integer, intent(in) :: nlit  !! number of literals
+        integer(int8), intent(inout), contiguous :: out(0:)  !! the output buffer (with padding)
+        integer, intent(inout) :: op  !! output position
+        integer, intent(in) :: fstart  !! first retained byte of the frame
+        integer(int64), intent(in) :: window_size  !! the frame's window size
+        integer, intent(in) :: block_end  !! the block may not write past here
+        integer(int64), intent(inout) :: rep(3)  !! repeat offsets
+        character(len=:), allocatable, intent(out) :: msg  !! allocated on error
+        integer :: i, k, b, avail, lls, ofs, mls, ll, ml, ofc, nb, lpos, d, dd, first, s
+        integer(int64) :: v, ofv, off
+        integer(int8) :: b8(8)
+        logical :: over
+
+        over = .false.
+        lls = read_bits(inbuf, p0, bitpos, ll_t%table_log, over)
+        ofs = read_bits(inbuf, p0, bitpos, of_t%table_log, over)
+        mls = read_bits(inbuf, p0, bitpos, ml_t%table_log, over)
+        lpos = 0
+        do i = 1, nseq
+            if (bitpos >= seq_bits_max + 56) then
+                ! Fast path: the container holds the 64 bits from byte b of
+                ! the stream, of which the lowest `avail` (56 to 63) are unread.
+                b = shiftr(bitpos - 56, 3)
+                v = load_le64(inbuf, p0 + b)
+                avail = bitpos - 8 * b
+                ofc = int(of_t%e(ofs)%xbits)
+                avail = avail - ofc
+                ofv = shiftl(1_int64, ofc) + iand(shiftr(v, avail), shiftl(1_int64, ofc) - 1)
+                nb = int(ml_t%e(mls)%xbits)
+                avail = avail - nb
+                ml = ml_t%e(mls)%base + int(iand(shiftr(v, avail), shiftl(1_int64, nb) - 1))
+                if (avail < seq_bits_second) then
+                    bitpos = 8 * b + avail
+                    b = shiftr(bitpos - 56, 3)
+                    v = load_le64(inbuf, p0 + b)
+                    avail = bitpos - 8 * b
+                end if
+                nb = int(ll_t%e(lls)%xbits)
+                avail = avail - nb
+                ll = ll_t%e(lls)%base + int(iand(shiftr(v, avail), shiftl(1_int64, nb) - 1))
+                if (i < nseq) then
+                    nb = int(ll_t%e(lls)%nbits)
+                    avail = avail - nb
+                    lls = ll_t%e(lls)%new_state + int(iand(shiftr(v, avail), shiftl(1_int64, nb) - 1))
+                    nb = int(ml_t%e(mls)%nbits)
+                    avail = avail - nb
+                    mls = ml_t%e(mls)%new_state + int(iand(shiftr(v, avail), shiftl(1_int64, nb) - 1))
+                    nb = int(of_t%e(ofs)%nbits)
+                    avail = avail - nb
+                    ofs = of_t%e(ofs)%new_state + int(iand(shiftr(v, avail), shiftl(1_int64, nb) - 1))
+                end if
+                bitpos = 8 * b + avail
+            else
+                ! Near the start of the stream: field by field, checked.
+                ofc = int(of_t%e(ofs)%xbits)
+                ofv = shiftl(1_int64, ofc) + read_bits(inbuf, p0, bitpos, ofc, over)
+                ml = ml_t%e(mls)%base + read_bits(inbuf, p0, bitpos, int(ml_t%e(mls)%xbits), over)
+                ll = ll_t%e(lls)%base + read_bits(inbuf, p0, bitpos, int(ll_t%e(lls)%xbits), over)
+                if (i < nseq) then
+                    lls = ll_t%e(lls)%new_state + read_bits(inbuf, p0, bitpos, int(ll_t%e(lls)%nbits), over)
+                    mls = ml_t%e(mls)%new_state + read_bits(inbuf, p0, bitpos, int(ml_t%e(mls)%nbits), over)
+                    ofs = of_t%e(ofs)%new_state + read_bits(inbuf, p0, bitpos, int(of_t%e(ofs)%nbits), over)
+                end if
+                if (over) then
+                    msg = 'sequence bit stream overrun'
+                    return
+                end if
+            end if
+
+            ! Repeat offsets (RFC 8878, 3.1.2.5).
+            if (ofv > 3) then
+                off = ofv - 3
+                rep(3) = rep(2)
+                rep(2) = rep(1)
+                rep(1) = off
+            else
+                if (ll == 0) ofv = ofv + 1
+                select case (int(ofv))
+                case (1)
+                    off = rep(1)
+                case (2)
+                    off = rep(2)
+                    rep(2) = rep(1)
+                    rep(1) = off
+                case (3)
+                    off = rep(3)
+                    rep(3) = rep(2)
+                    rep(2) = rep(1)
+                    rep(1) = off
+                case default
+                    off = rep(1) - 1
+                    if (off == 0) then
+                        msg = 'repeat offset of zero'
+                        return
+                    end if
+                    rep(3) = rep(2)
+                    rep(2) = rep(1)
+                    rep(1) = off
+                end select
+            end if
+
+            ! Execute: literals, then the match.
+            if (ll > nlit - lpos) then
+                msg = 'sequence uses more literals than the block has'
+                return
+            end if
+            if (op + ll + ml > block_end) then
+                msg = 'block output larger than the maximum block size'
+                return
+            end if
+            do k = 0, ll - 1, 8
+                b8 = lits(lpos + 1 + k:lpos + 8 + k)
+                out(op + k:op + k + 7) = b8
+            end do
+            op = op + ll
+            lpos = lpos + ll
+            if (off > op - fstart .or. off > window_size) then
+                msg = 'offset reaches before the start of the window'
+                return
+            end if
+            d = int(off)
             s = op
             if (d >= 8) then
                 ! With d >= 8 every byte read was written before, even when
-                ! the ranges overlap; the last chunk may write up to 7 bytes
-                ! past the match, into the padding.
+                ! the ranges overlap.
                 do k = 0, ml - 1, 8
                     b8 = out(s - d + k:s - d + k + 7)
                     out(s + k:s + k + 7) = b8
                 end do
             else
-                ! Short distance: byte by byte until the distance dd (the first
-                ! multiple of d that is at least 8) reaches only bytes already
-                ! written, then 8 at a time from dd back (as in inflate).
+                ! Short distance: byte by byte until the distance dd (the
+                ! first multiple of d that is at least 8) reaches only bytes
+                ! already written, then 8 at a time from dd back.
                 dd = d * ((7 + d) / d)
                 first = min(ml, dd - d)
                 do k = 0, first - 1
@@ -1034,9 +1114,42 @@ contains
                 end do
             end if
             op = op + ml
-        end subroutine copy_match
+        end do
+        if (bitpos /= 0) then
+            msg = 'sequence bit stream not fully used'
+            return
+        end if
+        ! The literals after the last sequence.
+        ll = nlit - lpos
+        if (op + ll > block_end) then
+            msg = 'block output larger than the maximum block size'
+            return
+        end if
+        do k = 0, ll - 1, 8
+            b8 = lits(lpos + 1 + k:lpos + 8 + k)
+            out(op + k:op + k + 7) = b8
+        end do
+        op = op + ll
+    end subroutine execute_sequences
 
-    end subroutine zstd_decompress
+    !> The 8 bytes at buf(i) as a little-endian integer.
+    pure integer(int64) function load_le64(buf, i)
+        integer(int8), intent(in), contiguous :: buf(:)  !! the buffer
+        integer, intent(in) :: i  !! index of the first byte
+        integer(int8) :: b8(8)
+        integer :: j
+        if (little_endian) then
+            ! Through a fixed-size array: `transfer` of the slice itself
+            ! compiled to a memcpy call.
+            b8 = buf(i:i + 7)
+            load_le64 = transfer(b8, 0_int64)
+        else
+            load_le64 = 0
+            do j = 7, 0, -1
+                load_le64 = ior(shiftl(load_le64, 8), iand(int(buf(i + j), int64), 255_int64))
+            end do
+        end if
+    end function load_le64
 
     !> Read the next k bits (k <= 31) of a backward bit stream starting at
     !> buf(p0), whose unread bits are the lowest `bitpos` bits from p0.
@@ -1093,8 +1206,8 @@ contains
         if (.not. ok) return
         t%table_log = table_log
         do u = 0, 2**table_log - 1
-            t%nbits(u) = dt%nbits(u)
-            t%new_state(u) = dt%new_state(u)
+            t%e(u)%nbits = int(dt%nbits(u), int8)
+            t%e(u)%new_state = int(dt%new_state(u), int16)
             call set_value(t, u, dt%symbol(u), kind)
         end do
     end subroutine build_seq_table
@@ -1108,14 +1221,14 @@ contains
         integer, intent(in) :: kind  !! 0 literal lengths, 1 offsets, 2 match lengths
         select case (kind)
         case (0)
-            t%base(u) = ll_base(sym)
-            t%xbits(u) = ll_bits(sym)
+            t%e(u)%base = ll_base(sym)
+            t%e(u)%xbits = int(ll_bits(sym), int8)
         case (1)
-            t%base(u) = 0
-            t%xbits(u) = sym
+            t%e(u)%base = 0
+            t%e(u)%xbits = int(sym, int8)
         case default
-            t%base(u) = ml_base(sym)
-            t%xbits(u) = ml_bits(sym)
+            t%e(u)%base = ml_base(sym)
+            t%e(u)%xbits = int(ml_bits(sym), int8)
         end select
     end subroutine set_value
 
