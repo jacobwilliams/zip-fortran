@@ -127,9 +127,9 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 
 ## Performance
 
-These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3. MB/s are of uncompressed data.
+These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3. MB/s are of uncompressed data. zlib is version 1.3.2, used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html) and [`zlib`](https://docs.python.org/3/library/zlib.html) modules (from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
 
-| operation                 | zip-fortran | zlib (Python) | Info-ZIP |
+| operation                 | zip-fortran | [zlib](https://zlib.net) (Python) | [Info-ZIP](https://infozip.sourceforge.net) |
 |---------------------------|------------:|--------------:|---------:|
 | write, level 1            |    153 MB/s |      157 MB/s | 118 MB/s |
 | write, level 6            |     55 MB/s |       35 MB/s |  33 MB/s |
