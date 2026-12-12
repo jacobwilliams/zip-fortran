@@ -41,6 +41,10 @@ ford = ">=7.0.13,<8"
 [feature.docs.tasks]
 docs = { cmd = "dot -c && ford ford.md", description = "Build the API documentation into build/doc" }
 
+[feature.lfortran.dependencies]
+lfortran = ">=0.54.0,<0.71"
+
 [environments]
 py = { features = ["py"], solve-group = "default" }
 docs = { features = ["docs"], no-default-feature = true }
+lfortran = { features = ["lfortran"], solve-group = "default" }

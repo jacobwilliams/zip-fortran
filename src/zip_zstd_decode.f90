@@ -99,6 +99,8 @@ contains
         integer(int8) :: hsym(0:2**huf_max_bits_decode - 1)
         integer :: hnb(0:2**huf_max_bits_decode - 1)
         integer :: hlog                    ! Huffman table log, 0 if none yet in this frame
+        integer :: hx2(0:2**huf_max_bits_decode - 1)  ! two-symbol decoding table (when hx2_used)
+        logical :: hx2_used                ! decode 4-stream literals with hx2
         integer(int64) :: rep(3)
         integer :: nlit
 
@@ -349,6 +351,7 @@ contains
             of_t%table_log = -1
             ml_t%table_log = -1
             hlog = 0
+            hx2_used = .false.
             rep = [1_int64, 4_int64, 8_int64]
 
             ! Blocks.
@@ -528,6 +531,10 @@ contains
                 if (ltype == set_compressed) then
                     call read_huffman_table(p0 + lhsize, csize, hdr_used)
                     if (failed) return
+                    ! As the reference, the choice of decoder is made with
+                    ! the table and kept for blocks that repeat it.
+                    hx2_used = huf_select_x2(nlit, csize)
+                    if (hx2_used) call huf_build_x2(hsym, hnb, hlog, hx2)
                 else if (hlog == 0) then
                     call fail('repeated Huffman table without a previous one')
                     return
@@ -762,7 +769,11 @@ contains
                 cnts(k) = seg
             end do
             cnts(4) = nlit - 3 * seg
-            call huf_decode_4(inbuf, ps, bp, hsym, hnb, hlog, lits, ds, cnts, msg)
+            if (hx2_used) then
+                call huf_decode_4x2(inbuf, ps, bp, hsym, hnb, hx2, hlog, lits, ds, cnts, msg)
+            else
+                call huf_decode_4(inbuf, ps, bp, hsym, hnb, hlog, lits, ds, cnts, msg)
+            end if
             if (allocated(msg)) call fail(msg)
         end subroutine huf_4_streams
 
@@ -1151,8 +1162,8 @@ contains
     !> starts at inbuf(p(s)), has bitpos(s) unread bits and fills
     !> lits(d(s)+1:d(s)+cnt(s)) (cnt(4) is the smallest count). While every
     !> stream has at least 57 bits left, the four are decoded in turns of
-    !> four symbols, so that the processor can work on them in parallel;
-    !> huf_decode then finishes each one.
+    !> five symbols (four if codes may have 12 bits), so that the processor
+    !> can work on them in parallel; huf_decode then finishes each one.
     subroutine huf_decode_4(inbuf, p, bitpos, hsym, hnb, hlog, lits, d, cnt, msg)
         integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer (8 bytes of padding after the streams)
         integer, intent(in) :: p(4)  !! index of each stream's first byte
@@ -1164,18 +1175,20 @@ contains
         integer, intent(in) :: d(4)  !! where each stream's literals start in lits (minus one)
         integer, intent(in) :: cnt(4)  !! number of literals in each stream
         character(len=:), allocatable, intent(out) :: msg  !! allocated on error
-        integer :: k, s, b1, b2, b3, b4
+        integer :: k, s, b1, b2, b3, b4, ns
+        ! Five codes of at most 11 bits fit in the 57 bits of one load.
+        ns = merge(5, 4, hlog <= 11)
         b1 = bitpos(1)
         b2 = bitpos(2)
         b3 = bitpos(3)
         b4 = bitpos(4)
         k = 0
-        do while (k + 4 <= cnt(4) .and. min(b1, b2, b3, b4) >= 57)
-            call huf_decode_quad(inbuf, p(1), b1, hsym, hnb, hlog, lits, d(1) + k)
-            call huf_decode_quad(inbuf, p(2), b2, hsym, hnb, hlog, lits, d(2) + k)
-            call huf_decode_quad(inbuf, p(3), b3, hsym, hnb, hlog, lits, d(3) + k)
-            call huf_decode_quad(inbuf, p(4), b4, hsym, hnb, hlog, lits, d(4) + k)
-            k = k + 4
+        do while (k + ns <= cnt(4) .and. min(b1, b2, b3, b4) >= 57)
+            call huf_decode_turn(inbuf, p(1), b1, hsym, hnb, hlog, lits, d(1) + k, ns)
+            call huf_decode_turn(inbuf, p(2), b2, hsym, hnb, hlog, lits, d(2) + k, ns)
+            call huf_decode_turn(inbuf, p(3), b3, hsym, hnb, hlog, lits, d(3) + k, ns)
+            call huf_decode_turn(inbuf, p(4), b4, hsym, hnb, hlog, lits, d(4) + k, ns)
+            k = k + ns
         end do
         bitpos = [b1, b2, b3, b4]
         do s = 1, 4
@@ -1184,9 +1197,10 @@ contains
         end do
     end subroutine huf_decode_4
 
-    !> Decode four symbols of a Huffman stream with at least 57 unread bits
-    !> into lits(d+1:d+4), from one 8-byte load (4 codes of at most 12 bits).
-    pure subroutine huf_decode_quad(inbuf, p0, bitpos, hsym, hnb, hlog, lits, d)
+    !> Decode ns symbols of a Huffman stream with at least 57 unread bits
+    !> into lits(d+1:d+ns), from one 8-byte load (ns codes of at most hlog
+    !> bits, ns * hlog <= 57).
+    pure subroutine huf_decode_turn(inbuf, p0, bitpos, hsym, hnb, hlog, lits, d, ns)
         integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer
         integer, intent(in) :: p0  !! index of the stream's first byte
         integer, intent(inout) :: bitpos  !! bits of the stream still unread (at least 57)
@@ -1195,19 +1209,149 @@ contains
         integer, intent(in) :: hlog  !! table log
         integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
         integer, intent(in) :: d  !! literals before these in lits
+        integer, intent(in) :: ns  !! number of symbols (4 or 5)
         integer :: b, avail, idx, i
         integer(int64) :: v, mask
         mask = shiftl(1_int64, hlog) - 1
         b = shiftr(bitpos - 57, 3)
         v = load_le64(inbuf, p0 + b)
         avail = bitpos - 8 * b
-        do i = 1, 4
+        do i = 1, ns
             idx = int(iand(shiftr(v, avail - hlog), mask))
             lits(d + i) = hsym(idx)
             avail = avail - hnb(idx)
         end do
         bitpos = 8 * b + avail
-    end subroutine huf_decode_quad
+    end subroutine huf_decode_turn
+
+    !> Whether a literals section of `nlit` literals in `csize` bytes
+    !> decodes faster with the two-symbol table, from the reference's
+    !> timings (HUF_selectDecoder): building that table costs more, and
+    !> it pays when codes are short.
+    pure logical function huf_select_x2(nlit, csize)
+        integer, intent(in) :: nlit  !! number of literals (1 .. 128 Ki)
+        integer, intent(in) :: csize  !! compressed size of the literals
+        !> Per compression ratio class q: table build time, and time per 256
+        !> symbols, of the one-symbol (1) and two-symbol (2) decoders.
+        integer, parameter :: table1(0:15) = [0, 0, 150, 170, 177, 197, 221, 256, 359, 582, 688, 825, 976, &
+                                              1180, 1377, 1412]
+        integer, parameter :: per256_1(0:15) = [0, 0, 216, 205, 199, 194, 192, 189, 188, 187, 187, 186, 185, &
+                                                186, 185, 185]
+        integer, parameter :: table2(0:15) = [1, 1, 381, 514, 539, 644, 735, 881, 1167, 1570, 1712, 1965, 2131, &
+                                              2070, 1731, 1695]
+        integer, parameter :: per256_2(0:15) = [1, 1, 119, 112, 110, 107, 107, 106, 109, 114, 122, 136, 150, &
+                                                175, 202, 202]
+        integer :: q, n256, t1, t2
+        q = 15
+        if (csize < nlit) q = 16 * csize / nlit
+        n256 = shiftr(nlit, 8)
+        t1 = table1(q) + per256_1(q) * n256
+        t2 = table2(q) + per256_2(q) * n256
+        ! A small advantage to the smaller table (less cache eviction).
+        t2 = t2 + shiftr(t2, 5)
+        huf_select_x2 = t2 < t1
+    end function huf_select_x2
+
+    !> Build the two-symbol decoding table from the one-symbol table: entry
+    !> idx holds the symbol coded by the leading bits of idx and, when its
+    !> code is short enough that the next code also fits in hlog bits, the
+    !> following symbol too (the reference's HUF_readDTableX2, with a table
+    !> of the same size as the one-symbol table). Each entry packs the
+    !> first symbol (bits 0-7), the second (8-15), the bits used (16-23)
+    !> and the number of symbols, 1 or 2 (24-25).
+    pure subroutine huf_build_x2(hsym, hnb, hlog, hx2)
+        integer(int8), intent(in) :: hsym(0:)  !! one-symbol table: symbols
+        integer, intent(in) :: hnb(0:)  !! one-symbol table: code lengths
+        integer, intent(in) :: hlog  !! table log
+        integer, intent(out) :: hx2(0:)  !! the two-symbol table
+        integer :: idx, mask, n1, n2, t2
+        mask = 2**hlog - 1
+        do idx = 0, mask
+            n1 = hnb(idx)
+            ! The bits after the first code, with zeros for those not known.
+            t2 = iand(shiftl(idx, n1), mask)
+            n2 = hnb(t2)
+            if (n1 + n2 <= hlog) then
+                hx2(idx) = iand(int(hsym(idx)), 255) + shiftl(iand(int(hsym(t2)), 255), 8) &
+                           + shiftl(n1 + n2, 16) + shiftl(2, 24)
+            else
+                hx2(idx) = iand(int(hsym(idx)), 255) + shiftl(n1, 16) + shiftl(1, 24)
+            end if
+        end do
+    end subroutine huf_build_x2
+
+    !> As huf_decode_4, with the two-symbol table: each lookup decodes one
+    !> or two symbols, so the streams advance unevenly. Turns run while every
+    !> stream has room for two symbols per lookup, so that no stream writes
+    !> into the next one's literals; huf_decode then finishes each stream.
+    subroutine huf_decode_4x2(inbuf, p, bitpos, hsym, hnb, hx2, hlog, lits, d, cnt, msg)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer (8 bytes of padding after the streams)
+        integer, intent(in) :: p(4)  !! index of each stream's first byte
+        integer, intent(inout) :: bitpos(4)  !! bits of each stream still unread
+        integer(int8), intent(in), contiguous :: hsym(0:)  !! one-symbol table: symbols
+        integer, intent(in), contiguous :: hnb(0:)  !! one-symbol table: code lengths
+        integer, intent(in), contiguous :: hx2(0:)  !! two-symbol table
+        integer, intent(in) :: hlog  !! table log (longest code, at most 12)
+        integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
+        integer, intent(in) :: d(4)  !! where each stream's literals start in lits (minus one)
+        integer, intent(in) :: cnt(4)  !! number of literals in each stream
+        character(len=:), allocatable, intent(out) :: msg  !! allocated on error
+        integer :: s, b1, b2, b3, b4, k1, k2, k3, k4, ns, k(4)
+        ns = merge(5, 4, hlog <= 11)
+        b1 = bitpos(1)
+        b2 = bitpos(2)
+        b3 = bitpos(3)
+        b4 = bitpos(4)
+        k1 = 0
+        k2 = 0
+        k3 = 0
+        k4 = 0
+        do while (min(b1, b2, b3, b4) >= 57 .and. &
+                  min(cnt(1) - k1, cnt(2) - k2, cnt(3) - k3, cnt(4) - k4) >= 2 * ns)
+            call huf_decode_turn_x2(inbuf, p(1), b1, hx2, hlog, lits, d(1), k1, ns)
+            call huf_decode_turn_x2(inbuf, p(2), b2, hx2, hlog, lits, d(2), k2, ns)
+            call huf_decode_turn_x2(inbuf, p(3), b3, hx2, hlog, lits, d(3), k3, ns)
+            call huf_decode_turn_x2(inbuf, p(4), b4, hx2, hlog, lits, d(4), k4, ns)
+        end do
+        bitpos = [b1, b2, b3, b4]
+        k = [k1, k2, k3, k4]
+        do s = 1, 4
+            call huf_decode(inbuf, p(s), bitpos(s), hsym, hnb, hlog, lits, d(s) + k(s), cnt(s) - k(s), msg)
+            if (allocated(msg)) return
+        end do
+    end subroutine huf_decode_4x2
+
+    !> Decode ns lookups (ns to 2*ns symbols) of a Huffman stream with at
+    !> least 57 unread bits into lits(d+k+1:), from one 8-byte load,
+    !> advancing k. Two bytes are written per lookup.
+    pure subroutine huf_decode_turn_x2(inbuf, p0, bitpos, hx2, hlog, lits, d, k, ns)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer
+        integer, intent(in) :: p0  !! index of the stream's first byte
+        integer, intent(inout) :: bitpos  !! bits of the stream still unread (at least 57)
+        integer, intent(in), contiguous :: hx2(0:)  !! two-symbol table
+        integer, intent(in) :: hlog  !! table log
+        integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
+        integer, intent(in) :: d  !! where the stream's literals start in lits (minus one)
+        integer, intent(inout) :: k  !! literals of the stream decoded so far
+        integer, intent(in) :: ns  !! number of lookups (ns * hlog <= 57)
+        integer :: b, avail, e, i, c
+        integer(int64) :: v, mask
+        mask = shiftl(1_int64, hlog) - 1
+        b = shiftr(bitpos - 57, 3)
+        v = load_le64(inbuf, p0 + b)
+        avail = bitpos - 8 * b
+        do i = 1, ns
+            e = hx2(int(iand(shiftr(v, avail - hlog), mask)))
+            ! Bytes 0..255 as int8 values (two's complement).
+            c = iand(e, 255)
+            lits(d + k + 1) = int(c - shiftl(iand(c, 128), 1), int8)
+            c = iand(shiftr(e, 8), 255)
+            lits(d + k + 2) = int(c - shiftl(iand(c, 128), 1), int8)
+            avail = avail - iand(shiftr(e, 16), 255)
+            k = k + shiftr(e, 24)
+        end do
+        bitpos = 8 * b + avail
+    end subroutine huf_decode_turn_x2
 
     !> The 8 bytes at buf(i) as a little-endian integer.
     pure integer(int64) function load_le64(buf, i)
