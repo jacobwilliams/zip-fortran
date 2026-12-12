@@ -14,7 +14,6 @@ module zip_inflate
     use zip_kinds, only: int8, int32, int64
     use zip_errors, only: zip_error, ZIP_ERR_FORMAT
     use zip_stream, only: byte_source, byte_sink
-    use zip_bytes, only: to_int8
     use zip_huffman, only: len_base, len_extra, dist_base, dist_extra, clen_order
     implicit none
     private
@@ -28,6 +27,8 @@ module zip_inflate
     integer(int64), parameter :: win_mask = win_size - 1
     integer, parameter :: max_dist = 32768                 !! largest back-reference distance
     integer, parameter :: in_chunk = 65536                 !! input read size
+    !> True on little-endian machines, where 8 input bytes can be loaded at once.
+    logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
 
 
     !> A canonical Huffman code.
@@ -109,6 +110,8 @@ contains
         !> `padded`, so that consuming them can be detected as truncation.
         subroutine need(n)
             integer, intent(in) :: n  !! number of bits required
+            integer :: k
+            integer(int64) :: v
             do while (bitcnt < n)
                 if (in_pos > in_len .and. .not. in_eof) then
                     call source%read(inbuf, in_len, err)
@@ -118,7 +121,15 @@ contains
                         in_len = 0
                     end if
                 end if
-                if (in_pos <= in_len) then
+                if (little_endian .and. in_pos + 7 <= in_len) then
+                    ! Load 8 bytes at once and keep the whole bytes that fit.
+                    k = shiftr(63 - bitcnt, 3)
+                    v = transfer(inbuf(in_pos:in_pos + 7), 0_int64)
+                    if (k < 8) v = iand(v, shiftl(1_int64, 8*k) - 1)
+                    bitbuf = ior(bitbuf, shiftl(v, bitcnt))
+                    in_pos = in_pos + k
+                    bitcnt = bitcnt + 8*k
+                else if (in_pos <= in_len) then
                     do while (bitcnt <= 56 .and. in_pos <= in_len)
                         bitbuf = ior(bitbuf, shiftl(iand(int(inbuf(in_pos), int64), 255_int64), bitcnt))
                         in_pos = in_pos + 1
@@ -147,7 +158,7 @@ contains
                 getbits = 0
                 return
             end if
-            call need(n)
+            if (bitcnt < n) call need(n)
             getbits = int(iand(bitbuf, shiftl(1_int64, n) - 1))
             call drop(n)
         end function getbits
@@ -157,7 +168,7 @@ contains
         integer function decode(h)
             type(huffman), intent(in) :: h  !! the code to decode with
             integer :: e, code, first, idx, l, cnt
-            call need(max_bits)
+            if (bitcnt < max_bits) call need(max_bits)
             e = h%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
             if (e /= 0) then
                 call drop(iand(e, 15))
@@ -187,7 +198,8 @@ contains
         !> Append one byte to the output.
         subroutine put_byte(b)
             integer, intent(in) :: b  !! byte value 0..255
-            win(iand(total, win_mask)) = to_int8(int(b, int32))
+            ! Inline 0..255 -> int8 (two's complement), avoiding a call per byte.
+            win(iand(total, win_mask)) = int(b - shiftl(shiftr(b, 7), 8), int8)
             total = total + 1
         end subroutine put_byte
 
@@ -277,7 +289,14 @@ contains
                         return
                     end if
                     length = len_base(sym) + getbits(len_extra(sym))
-                    dsym = decode(dc)
+                    if (bitcnt < max_bits) call need(max_bits)
+                    e = dc%fast(int(iand(bitbuf, int(fast_size - 1, int64))))
+                    if (e /= 0) then
+                        call drop(iand(e, 15))
+                        dsym = shiftr(e, 4)
+                    else
+                        dsym = decode(dc)
+                    end if
                     if (failed) return
                     if (dsym > 29) then
                         call fail('invalid distance symbol')

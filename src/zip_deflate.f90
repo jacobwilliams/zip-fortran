@@ -12,7 +12,7 @@
 !> as stored, fixed-Huffman or dynamic-Huffman data, whichever is smallest.
 !> Dynamic codes are optimal Huffman codes limited to 15 bits.
 module zip_deflate
-    use zip_kinds, only: int8, int32, int64
+    use zip_kinds, only: int8, int16, int32, int64
     use zip_errors, only: zip_error, ZIP_ERR_ARGUMENT
     use zip_stream, only: byte_source, byte_sink
     use zip_bytes, only: to_int8
@@ -32,6 +32,8 @@ module zip_deflate
     integer, parameter :: hash_bits = 15
     integer, parameter :: hash_size = 2**hash_bits
     integer, parameter :: hash_mask = hash_size - 1
+    !> True on little-endian machines (sets which end of a loaded word is the first byte).
+    logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
     integer, parameter :: hash_shift = 5                    !! (hash_bits + min_match - 1) / min_match
     integer, parameter :: lit_bufsize = 16384               !! symbols per block
     integer, parameter :: too_far = 4096                    !! length-3 matches farther than this are not worth it
@@ -569,30 +571,41 @@ contains
         integer, intent(out) :: best  !! length of the longest match found (prev_length if none longer)
         integer, intent(inout) :: match_start  !! set to the position of a longer match, if one is found
         integer :: cur, chain_len, limit, l
-        integer(int8) :: scan_end, scan_end1
+        integer(int16) :: scan_ends
+        integer(int64) :: x
         cur = cur_in
         chain_len = chain_in
         best = prev_length
         if (best >= max_len) return
-        limit = s - max_dist
-        scan_end1 = win(s + best - 1)
-        scan_end = win(s + best)
+        ! Links always point backward and -1 ends a chain, so `cur > limit`
+        ! is the only test needed.
+        limit = max(s - max_dist, -1)
+        scan_ends = transfer(win(s + best - 1:s + best), 0_int16)
         do
-            if (cur < 0 .or. cur <= limit .or. cur >= s) exit
-            ! A longer match must agree at positions best and best-1: test those first.
-            if (win(cur + best) == scan_end) then
-                if (win(cur + best - 1) == scan_end1 .and. win(cur) == win(s) .and. win(cur + 1) == win(s + 1)) then
+            if (cur <= limit) exit
+            ! A longer match must agree at positions best-1 and best: test those first.
+            if (transfer(win(cur + best - 1:cur + best), 0_int16) == scan_ends) then
+                if (win(cur) == win(s) .and. win(cur + 1) == win(s + 1)) then
+                    ! Compare 8 bytes at a time; the lowest differing byte ends the match.
                     l = 2
-                    do while (l < max_len)
-                        if (win(cur + l) /= win(s + l)) exit
-                        l = l + 1
+                    do while (l + 8 <= max_len)
+                        x = ieor(transfer(win(cur + l:cur + l + 7), 0_int64), transfer(win(s + l:s + l + 7), 0_int64))
+                        if (x /= 0) exit
+                        l = l + 8
                     end do
+                    if (l + 8 <= max_len) then
+                        l = l + shiftr(merge(trailz(x), leadz(x), little_endian), 3)
+                    else
+                        do while (l < max_len)
+                            if (win(cur + l) /= win(s + l)) exit
+                            l = l + 1
+                        end do
+                    end if
                     if (l > best) then
                         match_start = cur
                         best = l
                         if (l >= nice_len .or. l >= max_len) exit
-                        scan_end1 = win(s + best - 1)
-                        scan_end = win(s + best)
+                        scan_ends = transfer(win(s + best - 1:s + best), 0_int16)
                     end if
                 end if
             end if

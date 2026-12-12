@@ -293,9 +293,9 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 
 ## Performance targets
 
-- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.3–1.4× zlib's time, about 510 MB/s. Before tuning it was 2.2×.
+- Inflate throughput within 2–3× of zlib. Measured after Phase 6 tuning (`pixi run -e py bench`, 40 MB corpus, Apple M-series, `-O3`): reading and checking an archive takes 1.05–1.2× zlib's time, about 600 MB/s. Before tuning it was 2.2×.
 - CRC-32 above 1 GB/s with table lookups at `-O3`. Measured: about 3 GB/s with slicing-by-8, and about 6 GB/s with slicing-by-16, which made reading about 8% faster. zlib reaches about 30 GB/s with hardware CRC instructions, which standard Fortran can't use.
-- Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes about 1.2× zlib's time at each level (127, 29 and 16 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
+- Deflate within about 10% of zlib's compressed size. Measured: within 0.01% of zlib at levels 1, 6 and 9. Compression takes 1.35×, 1.05× and 1.1× zlib's time at levels 1, 6 and 9 (116, 32 and 17 MB/s), down from 1.45–1.8× before tuning, and is on par with Info-ZIP `zip`.
 - Memory use stays fixed while streaming, regardless of entry size (buffers plus a 32 KiB window, or the compressor's hash tables).
 - Any modification (adding, removing or renaming) costs one raw byte copy of the archive, with no recompression. Added data is written twice: once to the staging file, once into the new archive.
 
@@ -345,6 +345,18 @@ Lessons from implementation that aren't obvious from the code:
 
 - **No same-array slice copies or `where` in hot loops.** gfortran makes a temporary copy for `win(a:b) = win(c:d)` and for `where` on the same array, which made the deflate window slide, the hash-chain rebase and the inflate match copy several times slower. Plain `do` loops (which also give the byte-by-byte semantics an overlapping match copy needs) fixed it.
 - **Hot-path details that mattered** (Phase 6): the deflate bit writer stores 4 bytes at a time; the match search is a module-level `pure` routine on contiguous arrays that checks the match's last bytes first; inflate decodes short literal/length codes inline and tests a local `failed` flag instead of calling `err%ok()` per symbol.
+- **Second tuning round** (after v0.1.0), measured one change at a time:
+  - Helped:
+    - inflate refills its bit buffer 8 bytes at a time (`transfer` of an 8-byte slice compiles to one load), and only calls `need` when bits are short: about +9% read.
+    - Distance codes use the inline fast table, and output bytes are converted inline: about +3%.
+    - The match search compares 8 bytes at a time (XOR, then `trailz`): +3–4%.
+    - Its loop needs only `cur > limit`: +5%.
+    - Checking both end bytes with one 16-bit load: +10% at levels 6 and 9, but −6% at level 1. It was kept because level 6 is the default.
+    - These changes leave the compressed output byte-for-byte identical.
+  - Didn't help:
+    - `-flto` and `-mcpu=native` (no gain or slightly slower).
+    - Slicing-by-32 for CRC (about 40% slower than slicing-by-16: 32 table addresses don't fit in ARM64's registers, so the compiler spills to the stack).
+  - The match search is about 85% of compression time, mostly the hash-chain walk itself, not the byte comparisons.
 - **Profiling on macOS:** `sample PID SECONDS -f out.txt` on the binary itself, started from `pixi run bash -c '...'` so the pixi wrapper isn't what gets sampled. The "Sort by top of stack" section is the useful part.
 - **Scratch files live in `build/tmp`**, not `test/tmp`: fpm compiles every `.f90` under `test/`, so an extracted source file there broke the build.
 - **FORD needs `dot -c` in the pixi env.** Conda's graphviz registers its layout plugins in a post-link script that pixi doesn't run, so the `docs` task runs `dot -c` first. FORD also reads `word:` at the start of a doc comment as a metadata key.
