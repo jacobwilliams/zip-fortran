@@ -64,6 +64,9 @@ module zip_stream
     type, extends(byte_sink), public :: memory_sink
         integer(int8), allocatable :: data(:)   !! storage; only data(1:n) is valid
         integer(int64) :: n = 0                 !! number of bytes written
+        !> Expected total, if known: the storage grows no further than this
+        !> unless more data comes (so that it can end exactly full).
+        integer(int64) :: expected = -1
     contains
         procedure :: put => memory_sink_put
         procedure :: bytes => memory_sink_bytes
@@ -109,7 +112,8 @@ contains
         self%pos = self%pos + n
     end subroutine memory_source_read
 
-    !> Append bytes, growing the storage geometrically.
+    !> Append bytes, growing the storage geometrically (but not past the
+    !> expected total, if set and enough).
     subroutine memory_sink_put(self, data, err)
         class(memory_sink), intent(inout) :: self  !! the sink
         integer(int8), intent(in) :: data(:)  !! bytes to append
@@ -127,6 +131,7 @@ contains
         end if
         if (need > size(self%data, kind=int64)) then
             cap = max(need, 2 * size(self%data, kind=int64))
+            if (self%expected >= need) cap = min(cap, self%expected)
             allocate(tmp(cap), stat=ios)
             if (ios /= 0) then
                 call err%set(ZIP_ERR_LIMIT, 'out of memory')

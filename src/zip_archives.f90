@@ -584,12 +584,18 @@ contains
         else
             sink = entry_sink(target=to_memory)
             ! Start with the declared size (bounded by prepare_entry), at most 16 MiB;
-            ! the buffer grows with the real output if needed.
+            ! the buffer grows with the real output if needed, up to the
+            ! declared size, so that it ends exactly full.
             allocate(sink%mem%data(max(1_int64, min(self%records(i)%usize, 16777216_int64))))
+            sink%mem%expected = self%records(i)%usize
             call stream_entry(self, i, data_offset, sink)
             if (.not. self%err%ok()) return
             if (present(to_bytes)) then
-                to_bytes = sink%mem%bytes()
+                if (sink%mem%n == size(sink%mem%data, kind=int64)) then
+                    call move_alloc(sink%mem%data, to_bytes)  ! no copy
+                else
+                    to_bytes = sink%mem%bytes()
+                end if
             else
                 to_string = bytes_to_string(sink%mem%data(1:sink%mem%n))
             end if

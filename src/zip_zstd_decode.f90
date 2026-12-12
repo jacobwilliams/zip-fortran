@@ -726,74 +726,44 @@ contains
             integer, intent(in) :: n  !! size in bytes
             integer, intent(in) :: d0  !! literals already in lits before this stream
             integer, intent(in) :: cnt  !! number of literals to decode
-            integer :: bitpos, k, b, avail, idx, mask, nb
-            integer(int64) :: v
+            integer :: bitpos
+            character(len=:), allocatable :: msg
             call stream_start(p0, n, bitpos)
             if (failed) return
-            mask = 2**hlog - 1
-            k = 0
-            do while (k < cnt)
-                if (bitpos >= 57) then
-                    ! One 8-byte load serves several symbols.
-                    b = shiftr(bitpos - 57, 3)
-                    v = load64(p0 + b)
-                    avail = bitpos - 8 * b
-                    do while (avail >= hlog .and. k < cnt)
-                        idx = int(iand(shiftr(v, avail - hlog), int(mask, int64)))
-                        k = k + 1
-                        lits(d0 + k) = hsym(idx)
-                        avail = avail - hnb(idx)
-                    end do
-                    bitpos = 8 * b + avail
-                else
-                    if (bitpos >= hlog) then
-                        idx = int(iand(shiftr(load64(p0 + shiftr(bitpos - hlog, 3)), iand(bitpos - hlog, 7)), &
-                                       int(mask, int64)))
-                    else
-                        idx = int(shiftl(iand(load64(p0), shiftl(1_int64, bitpos) - 1), hlog - bitpos))
-                    end if
-                    nb = hnb(idx)
-                    if (nb > bitpos) then
-                        call fail('Huffman stream overrun')
-                        return
-                    end if
-                    k = k + 1
-                    lits(d0 + k) = hsym(idx)
-                    bitpos = bitpos - nb
-                end if
-            end do
-            if (bitpos /= 0) call fail('Huffman stream not fully used')
+            call huf_decode(inbuf, p0, bitpos, hsym, hnb, hlog, lits, d0, cnt, msg)
+            if (allocated(msg)) call fail(msg)
         end subroutine huf_stream
 
         !> Decode nlit literals from four Huffman streams at inbuf(p0:p0+n-1).
         subroutine huf_4_streams(p0, n)
             integer, intent(in) :: p0  !! index of the jump table
             integer, intent(in) :: n  !! size of jump table and streams
-            integer :: s1, s2, s3, s4, seg, p
+            integer :: sz(4), ps(4), bp(4), ds(4), cnts(4), seg, k
+            character(len=:), allocatable :: msg
             if (n < 10) then
                 call fail('truncated Huffman streams')
                 return
             end if
-            s1 = int(le(p0, 2))
-            s2 = int(le(p0 + 2, 2))
-            s3 = int(le(p0 + 4, 2))
-            s4 = n - 6 - s1 - s2 - s3
-            if (s4 < 1 .or. s1 < 1 .or. s2 < 1 .or. s3 < 1) then
+            sz(1) = int(le(p0, 2))
+            sz(2) = int(le(p0 + 2, 2))
+            sz(3) = int(le(p0 + 4, 2))
+            sz(4) = n - 6 - sz(1) - sz(2) - sz(3)
+            if (any(sz < 1)) then
                 call fail('invalid Huffman jump table')
                 return
             end if
             seg = (nlit + 3) / 4
-            p = p0 + 6
-            call huf_stream(p, s1, 0, seg)
-            if (failed) return
-            p = p + s1
-            call huf_stream(p, s2, seg, seg)
-            if (failed) return
-            p = p + s2
-            call huf_stream(p, s3, 2 * seg, seg)
-            if (failed) return
-            p = p + s3
-            call huf_stream(p, s4, 3 * seg, nlit - 3 * seg)
+            ps(1) = p0 + 6
+            do k = 1, 4
+                if (k > 1) ps(k) = ps(k - 1) + sz(k - 1)
+                call stream_start(ps(k), sz(k), bp(k))
+                if (failed) return
+                ds(k) = (k - 1) * seg
+                cnts(k) = seg
+            end do
+            cnts(4) = nlit - 3 * seg
+            call huf_decode_4(inbuf, ps, bp, hsym, hnb, hlog, lits, ds, cnts, msg)
+            if (allocated(msg)) call fail(msg)
         end subroutine huf_4_streams
 
         !> Decode the sequences section at inbuf(p0:p0+n-1) and execute the
@@ -1119,6 +1089,120 @@ contains
         end do
         op = op + ll
     end subroutine execute_sequences
+
+    !> Decode `cnt` literals from the backward Huffman stream at inbuf(p0:),
+    !> whose unread bits are the lowest `bitpos`, into lits(d0+1:d0+cnt);
+    !> the stream must then be used up exactly. Each 8-byte load serves
+    !> several symbols while enough bits remain; the last ones are read one
+    !> at a time, checked against the start of the stream.
+    subroutine huf_decode(inbuf, p0, bitpos, hsym, hnb, hlog, lits, d0, cnt, msg)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer (8 bytes of padding after the stream)
+        integer, intent(in) :: p0  !! index of the stream's first byte
+        integer, intent(inout) :: bitpos  !! bits of the stream still unread
+        integer(int8), intent(in), contiguous :: hsym(0:)  !! decoding table: symbol of each hlog-bit prefix
+        integer, intent(in), contiguous :: hnb(0:)  !! decoding table: its code length
+        integer, intent(in) :: hlog  !! table log (longest code)
+        integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
+        integer, intent(in) :: d0  !! literals already in lits before these
+        integer, intent(in) :: cnt  !! number of literals to decode
+        character(len=:), allocatable, intent(out) :: msg  !! allocated on error
+        integer :: k, b, avail, idx, nb
+        integer(int64) :: v, mask
+        mask = shiftl(1_int64, hlog) - 1
+        k = 0
+        do while (k < cnt)
+            if (bitpos >= 57) then
+                ! One 8-byte load serves several symbols.
+                b = shiftr(bitpos - 57, 3)
+                v = load_le64(inbuf, p0 + b)
+                avail = bitpos - 8 * b
+                do while (avail >= hlog .and. k < cnt)
+                    idx = int(iand(shiftr(v, avail - hlog), mask))
+                    k = k + 1
+                    lits(d0 + k) = hsym(idx)
+                    avail = avail - hnb(idx)
+                end do
+                bitpos = 8 * b + avail
+            else
+                if (bitpos >= hlog) then
+                    idx = int(iand(shiftr(load_le64(inbuf, p0 + shiftr(bitpos - hlog, 3)), iand(bitpos - hlog, 7)), mask))
+                else
+                    idx = int(shiftl(iand(load_le64(inbuf, p0), shiftl(1_int64, bitpos) - 1), hlog - bitpos))
+                end if
+                nb = hnb(idx)
+                if (nb > bitpos) then
+                    msg = 'Huffman stream overrun'
+                    return
+                end if
+                k = k + 1
+                lits(d0 + k) = hsym(idx)
+                bitpos = bitpos - nb
+            end if
+        end do
+        if (bitpos /= 0) msg = 'Huffman stream not fully used'
+    end subroutine huf_decode
+
+    !> Decode the four Huffman streams of a literals section: stream s
+    !> starts at inbuf(p(s)), has bitpos(s) unread bits and fills
+    !> lits(d(s)+1:d(s)+cnt(s)) (cnt(4) is the smallest count). While every
+    !> stream has at least 57 bits left, the four are decoded in turns of
+    !> four symbols, so that the processor can work on them in parallel;
+    !> huf_decode then finishes each one.
+    subroutine huf_decode_4(inbuf, p, bitpos, hsym, hnb, hlog, lits, d, cnt, msg)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer (8 bytes of padding after the streams)
+        integer, intent(in) :: p(4)  !! index of each stream's first byte
+        integer, intent(inout) :: bitpos(4)  !! bits of each stream still unread
+        integer(int8), intent(in), contiguous :: hsym(0:)  !! decoding table: symbol of each hlog-bit prefix
+        integer, intent(in), contiguous :: hnb(0:)  !! decoding table: its code length
+        integer, intent(in) :: hlog  !! table log (longest code, at most 12)
+        integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
+        integer, intent(in) :: d(4)  !! where each stream's literals start in lits (minus one)
+        integer, intent(in) :: cnt(4)  !! number of literals in each stream
+        character(len=:), allocatable, intent(out) :: msg  !! allocated on error
+        integer :: k, s, b1, b2, b3, b4
+        b1 = bitpos(1)
+        b2 = bitpos(2)
+        b3 = bitpos(3)
+        b4 = bitpos(4)
+        k = 0
+        do while (k + 4 <= cnt(4) .and. min(b1, b2, b3, b4) >= 57)
+            call huf_decode_quad(inbuf, p(1), b1, hsym, hnb, hlog, lits, d(1) + k)
+            call huf_decode_quad(inbuf, p(2), b2, hsym, hnb, hlog, lits, d(2) + k)
+            call huf_decode_quad(inbuf, p(3), b3, hsym, hnb, hlog, lits, d(3) + k)
+            call huf_decode_quad(inbuf, p(4), b4, hsym, hnb, hlog, lits, d(4) + k)
+            k = k + 4
+        end do
+        bitpos = [b1, b2, b3, b4]
+        do s = 1, 4
+            call huf_decode(inbuf, p(s), bitpos(s), hsym, hnb, hlog, lits, d(s) + k, cnt(s) - k, msg)
+            if (allocated(msg)) return
+        end do
+    end subroutine huf_decode_4
+
+    !> Decode four symbols of a Huffman stream with at least 57 unread bits
+    !> into lits(d+1:d+4), from one 8-byte load (4 codes of at most 12 bits).
+    pure subroutine huf_decode_quad(inbuf, p0, bitpos, hsym, hnb, hlog, lits, d)
+        integer(int8), intent(in), contiguous :: inbuf(:)  !! the input buffer
+        integer, intent(in) :: p0  !! index of the stream's first byte
+        integer, intent(inout) :: bitpos  !! bits of the stream still unread (at least 57)
+        integer(int8), intent(in), contiguous :: hsym(0:)  !! decoding table: symbols
+        integer, intent(in), contiguous :: hnb(0:)  !! decoding table: code lengths
+        integer, intent(in) :: hlog  !! table log
+        integer(int8), intent(inout), contiguous :: lits(:)  !! receives the literals
+        integer, intent(in) :: d  !! literals before these in lits
+        integer :: b, avail, idx, i
+        integer(int64) :: v, mask
+        mask = shiftl(1_int64, hlog) - 1
+        b = shiftr(bitpos - 57, 3)
+        v = load_le64(inbuf, p0 + b)
+        avail = bitpos - 8 * b
+        do i = 1, 4
+            idx = int(iand(shiftr(v, avail - hlog), mask))
+            lits(d + i) = hsym(idx)
+            avail = avail - hnb(idx)
+        end do
+        bitpos = 8 * b + avail
+    end subroutine huf_decode_quad
 
     !> The 8 bytes at buf(i) as a little-endian integer.
     pure integer(int64) function load_le64(buf, i)
