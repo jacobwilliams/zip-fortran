@@ -21,6 +21,7 @@ contains
         testsuite = [ &
             new_unittest('round-trip-small', test_small), &
             new_unittest('round-trip-runs', test_runs), &
+            new_unittest('round-trip-short-periods', test_short_periods), &
             new_unittest('round-trip-text', test_text), &
             new_unittest('round-trip-random', test_random), &
             new_unittest('round-trip-window-sizes', test_window_sizes), &
@@ -143,6 +144,41 @@ contains
             c = round_trip(b, level, error); if (allocated(error)) return
         end do
     end subroutine test_runs
+
+    !> Repeats with periods 1 to 9 and many lengths (matches at short distances,
+    !> which inflate copies in 8-byte chunks), over 200 KB so that matches also
+    !> land at the inflate window's wrap-around.
+    subroutine test_short_periods(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer(int8), allocatable :: b(:), noise(:)
+        integer :: n, p, run, k, j, level
+        integer(int64) :: c
+        allocate(b(200000))
+        noise = random_bytes(size(b), 5)
+        n = 0
+        j = 0
+        do while (n < size(b))
+            j = j + 1
+            p = mod(j, 9) + 1
+            run = mod(j * 37, 300) + 3
+            ! A fresh pattern of period p, then copies of it, then a little noise.
+            do k = 1, min(run, size(b) - n)
+                if (k <= p) then
+                    b(n + k) = noise(n + k)
+                else
+                    b(n + k) = b(n + k - p)
+                end if
+            end do
+            n = min(n + run, size(b))
+            do k = 1, min(3, size(b) - n)
+                b(n + k) = noise(n + k)
+            end do
+            n = min(n + 3, size(b))
+        end do
+        do level = 1, 9, 4
+            c = round_trip(b, level, error); if (allocated(error)) return
+        end do
+    end subroutine test_short_periods
 
     !> Text at every level.
     subroutine test_text(error)

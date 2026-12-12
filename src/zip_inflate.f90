@@ -276,7 +276,8 @@ contains
             type(huffman), intent(in) :: lc  !! literal/length code
             type(huffman), intent(in) :: dc  !! distance code
             integer :: length, d, k, s, src, e, n
-            integer(int64) :: w8
+            integer :: dd, first
+            integer(int8) :: b8(8)  ! one 8-byte chunk (a fixed-size copy compiles to one load and store)
             do
                 if (bitcnt < max_bits) call need(max_bits)
                 e = lc%op(int(iand(bitbuf, int(fast_size - 1, int64))))
@@ -326,8 +327,25 @@ contains
                         ! window slots holding the oldest data, which is neither
                         ! unflushed nor within max_dist.
                         do k = 0, length - 1, 8
-                            w8 = transfer(win(src + k:src + k + 7), 0_int64)
-                            win(s + k:s + k + 7) = transfer(w8, win(0:7))
+                            b8 = win(src + k:src + k + 7)
+                            win(s + k:s + k + 7) = b8
+                        end do
+                        total = total + length
+                    else if (d < 8 .and. s >= d .and. s + length + 8 <= win_size) then
+                        ! Short distance: the output repeats with period d, so any
+                        ! multiple of d is an equally valid distance once enough bytes
+                        ! are written. Copy byte by byte until distance dd (the first
+                        ! multiple of d that is at least 8) reaches only output of this
+                        ! match or the d bytes it repeats, then 8 bytes at a time from
+                        ! dd back.
+                        dd = d * ((7 + d) / d)
+                        first = min(length, dd - d)
+                        do k = 0, first - 1
+                            win(s + k) = win(s + k - d)
+                        end do
+                        do k = first, length - 1, 8
+                            b8 = win(s + k - dd:s + k - dd + 7)
+                            win(s + k:s + k + 7) = b8
                         end do
                         total = total + length
                     else if (s + length <= win_size .and. src + length <= win_size) then
