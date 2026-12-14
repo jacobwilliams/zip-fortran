@@ -18,6 +18,7 @@ contains
         type(unittest_type), allocatable, intent(out) :: testsuite(:)  !! the tests in this suite
         testsuite = [ &
             new_unittest('append', test_append), &
+            new_unittest('append-to-empty', test_append_to_empty), &
             new_unittest('remove', test_remove), &
             new_unittest('rename', test_rename), &
             new_unittest('extract-remove', test_extract_remove), &
@@ -162,6 +163,40 @@ contains
         call check(error, all(b == big_data()), 'old entry'); if (allocated(error)) return
         call z%close()
     end subroutine test_append
+
+    !> Entries can be added to an archive opened in mode 'a' with no entries
+    !> (its record array starts with size 0 and must still grow).
+    subroutine test_append_to_empty(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(zip_archive) :: z
+        character(len=:), allocatable :: path, s
+        character(len=16) :: name
+        integer :: i, ist
+        path = scratch('m_append_empty.zip')
+        call zip_make_dirs(scratch(''), ist)
+        call z%open(path, mode='w', stat=ist)
+        call check(error, ist, ZIP_OK, 'open w'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close empty'); if (allocated(error)) return
+        call z%open(path, mode='a', stat=ist)
+        call check(error, ist, ZIP_OK, 'open a'); if (allocated(error)) return
+        call check(error, z%count(), 0, 'count before'); if (allocated(error)) return
+        do i = 1, 40   ! past the first few growth steps
+            write(name, '(a,i0,a)') 'f', i, '.txt'
+            call z%add_string(trim(name), trim(name), stat=ist)
+            call check(error, ist, ZIP_OK, 'add '//trim(name)); if (allocated(error)) return
+        end do
+        call check(error, z%count(), 40, 'count after'); if (allocated(error)) return
+        call z%close(stat=ist)
+        call check(error, ist, ZIP_OK, 'close'); if (allocated(error)) return
+        call check(error, no_leftovers(path), 'no temporary files'); if (allocated(error)) return
+        call check(error, test_file(path), ZIP_OK, 'test()'); if (allocated(error)) return
+        call z%open(path)
+        call check(error, z%count(), 40, 'count reopened'); if (allocated(error)) return
+        call z%extract('f40.txt', to_string=s)
+        call check(error, s, 'f40.txt', 'last entry'); if (allocated(error)) return
+        call z%close()
+    end subroutine test_append_to_empty
 
     !> Removing entries.
     subroutine test_remove(error)

@@ -1077,7 +1077,8 @@ contains
         integer(int64), intent(in) :: end_pos  !! 0-based offset just past the entry's data
         type(central_record), allocatable :: tmp(:)
         if (self%n_records == size(self%records)) then
-            allocate(tmp(2 * size(self%records)))
+            ! max(): an archive opened in mode 'a' with no entries has size 0
+            allocate(tmp(max(16, 2 * size(self%records))))
             tmp(1:self%n_records) = self%records(1:self%n_records)
             call move_alloc(tmp, self%records)
         end if
