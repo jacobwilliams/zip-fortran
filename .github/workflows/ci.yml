@@ -17,7 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
+        include:
+          - { os: ubuntu-latest, coverage: true }
+          - { os: macos-latest }
+          - { os: macos-15-intel }
+          - { os: windows-latest }
     steps:
       - uses: actions/checkout@v7
 
@@ -26,10 +30,29 @@ jobs:
           pixi-version: v0.80.0
           locked: true
           cache: true
-          environments: default py
+          environments: default py${{ matrix.coverage && ' coverage' || '' }}
 
       - name: Test (debug, runtime checks)
+        if: ${{ !matrix.coverage }}
         run: pixi run test
+
+      # The same debug tests, instrumented with gcov; only src/ is reported.
+      - name: Test (debug, runtime checks, coverage)
+        if: matrix.coverage
+        run: pixi run -e coverage coverage-test
+
+      - name: Coverage report
+        if: matrix.coverage
+        run: pixi run -e coverage coverage-report
+
+      - name: Upload coverage to Codecov
+        if: matrix.coverage
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          files: build/coverage.xml
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
       - name: Test (release)
         run: pixi run test-release

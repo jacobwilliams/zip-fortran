@@ -41,10 +41,21 @@ ford = ">=7.0.13,<8"
 [feature.docs.tasks]
 docs = { cmd = "dot -c && ford ford.md", description = "Build the API documentation into build/doc" }
 
+# Line coverage of the library (src/ only, not tests) as Cobertura XML for Codecov:
+# the same debug tests as `test`, instrumented with gcov.
+[feature.coverage.dependencies]
+gcovr = "*"
+
+[feature.coverage.tasks]
+coverage-test = { cmd = "fpm test --profile debug --flag \"$ZIP_DEBUG_FLAGS --coverage\"", description = "Run the test suite (debug, runtime checks) with gcov instrumentation" }
+coverage-report = { cmd = "gcovr --root . --filter src/ --gcov-executable gcov --xml build/coverage.xml --print-summary", description = "Line coverage of src/ into build/coverage.xml" }
+coverage = { depends-on = ["coverage-test", "coverage-report"], description = "Instrumented tests, then build/coverage.xml" }
+
 [feature.lfortran.dependencies]
 lfortran = ">=0.54.0,<0.71"
 
 [environments]
 py = { features = ["py"], solve-group = "default" }
+coverage = { features = ["coverage"], solve-group = "default" }
 docs = { features = ["docs"], no-default-feature = true }
 lfortran = { features = ["lfortran"], solve-group = "default" }
