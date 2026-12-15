@@ -157,48 +157,48 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 
 ## Performance
 
-These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, best of 3 (one run for writing at Zstandard levels 16–19). MB/s are of uncompressed data. zlib 1.3.2 and libzstd 1.6.0 are used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html), [`zlib`](https://docs.python.org/3/library/zlib.html) and [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html) modules (Python 3.15, from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
+These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, the best of two runs of it, each the best of 3 (writing at Zstandard levels 16–19: one each). MB/s are of uncompressed data. zlib 1.3.2 and libzstd 1.6.0 are used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html), [`zlib`](https://docs.python.org/3/library/zlib.html) and [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html) modules (Python 3.15, from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
 
 Deflate:
 
 | operation                 | zip-fortran | [zlib](https://zlib.net) (Python) | [Info-ZIP](https://infozip.sourceforge.net) |
 |---------------------------|------------:|--------------:|---------:|
-| write, level 1            |    154 MB/s |      155 MB/s | 101 MB/s |
-| write, level 6            |     56 MB/s |       35 MB/s |  33 MB/s |
-| write, level 9            |     31 MB/s |       20 MB/s |  18 MB/s |
-| read, level 1 archive     |    716 MB/s |      630 MB/s | 201 MB/s |
-| read, level 6 archive     |    744 MB/s |      689 MB/s | 231 MB/s |
-| read, level 9 archive     |    745 MB/s |      689 MB/s | 231 MB/s |
+| write, level 1            |    160 MB/s |      159 MB/s | 119 MB/s |
+| write, level 6            |     57 MB/s |       35 MB/s |  34 MB/s |
+| write, level 9            |     33 MB/s |       20 MB/s |  19 MB/s |
+| read, level 1 archive     |    707 MB/s |      633 MB/s | 213 MB/s |
+| read, level 6 archive     |    772 MB/s |      679 MB/s | 232 MB/s |
+| read, level 9 archive     |    786 MB/s |      690 MB/s | 236 MB/s |
 
 Zstandard:
 
 | level | write, zip-fortran | write, [libzstd](https://github.com/facebook/zstd) | read, zip-fortran | read, libzstd | size, zip-fortran | size, libzstd |
 |------:|------------:|------------:|------------:|------------:|---------:|---------:|
-| 1     | 447 MB/s    | 634 MB/s    | 1134 MB/s   | 1801 MB/s   | 17.12 MB | 18.03 MB |
-| 2     | 378 MB/s    | 586 MB/s    | 1081 MB/s   | 1729 MB/s   | 17.14 MB | 17.14 MB |
-| 3     | 287 MB/s    | 425 MB/s    | 985 MB/s    | 1737 MB/s   | 17.19 MB | 17.23 MB |
-| 4     | 236 MB/s    | 411 MB/s    | 938 MB/s    | 1580 MB/s   | 17.19 MB | 17.23 MB |
-| 5     | 141 MB/s    | 255 MB/s    | 982 MB/s    | 1463 MB/s   | 17.05 MB | 17.04 MB |
-| 6     | 98 MB/s     | 168 MB/s    | 1019 MB/s   | 1595 MB/s   | 16.80 MB | 16.80 MB |
-| 7     | 84 MB/s     | 139 MB/s    | 1041 MB/s   | 1656 MB/s   | 16.70 MB | 16.70 MB |
-| 8     | 64 MB/s     | 104 MB/s    | 965 MB/s    | 1735 MB/s   | 16.69 MB | 16.69 MB |
-| 9     | 50 MB/s     | 101 MB/s    | 970 MB/s    | 1686 MB/s   | 16.69 MB | 16.68 MB |
-| 10    | 43 MB/s     | 71 MB/s     | 977 MB/s    | 1713 MB/s   | 16.56 MB | 16.56 MB |
-| 11    | 31 MB/s     | 45 MB/s     | 991 MB/s    | 1718 MB/s   | 16.46 MB | 16.46 MB |
-| 12    | 28 MB/s     | 42 MB/s     | 992 MB/s    | 1769 MB/s   | 16.45 MB | 16.45 MB |
-| 13    | 29 MB/s     | 15 MB/s     | 938 MB/s    | 1766 MB/s   | 16.64 MB | 16.38 MB |
-| 14    | 15 MB/s     | 11 MB/s     | 975 MB/s    | 1716 MB/s   | 16.53 MB | 16.24 MB |
-| 15    | 8.5 MB/s    | 7.4 MB/s    | 972 MB/s    | 1717 MB/s   | 16.43 MB | 16.17 MB |
-| 16    | 5.1 MB/s    | 8.2 MB/s    | 1100 MB/s   | 1838 MB/s   | 15.59 MB | 15.59 MB |
-| 17    | 3.9 MB/s    | 4.7 MB/s    | 898 MB/s    | 1927 MB/s   | 15.58 MB | 15.58 MB |
-| 18    | 3.3 MB/s    | 4.0 MB/s    | 1071 MB/s   | 1877 MB/s   | 15.53 MB | 15.53 MB |
-| 19    | 2.5 MB/s    | 2.8 MB/s    | 1066 MB/s   | 1794 MB/s   | 15.51 MB | 15.51 MB |
+| 1     | 481 MB/s    | 630 MB/s    | 1465 MB/s   | 1910 MB/s   | 17.14 MB | 18.25 MB |
+| 2     | 396 MB/s    | 593 MB/s    | 1260 MB/s   | 1799 MB/s   | 17.15 MB | 17.15 MB |
+| 3     | 304 MB/s    | 424 MB/s    | 1108 MB/s   | 1788 MB/s   | 17.20 MB | 17.23 MB |
+| 4     | 292 MB/s    | 414 MB/s    | 1031 MB/s   | 1665 MB/s   | 17.20 MB | 17.23 MB |
+| 5     | 164 MB/s    | 264 MB/s    | 1060 MB/s   | 1620 MB/s   | 17.06 MB | 17.05 MB |
+| 6     | 108 MB/s    | 173 MB/s    | 1101 MB/s   | 1681 MB/s   | 16.81 MB | 16.80 MB |
+| 7     | 90 MB/s     | 140 MB/s    | 1052 MB/s   | 1712 MB/s   | 16.71 MB | 16.70 MB |
+| 8     | 68 MB/s     | 105 MB/s    | 1096 MB/s   | 1735 MB/s   | 16.69 MB | 16.69 MB |
+| 9     | 64 MB/s     | 104 MB/s    | 1074 MB/s   | 1812 MB/s   | 16.69 MB | 16.69 MB |
+| 10    | 50 MB/s     | 73 MB/s     | 1095 MB/s   | 1724 MB/s   | 16.57 MB | 16.57 MB |
+| 11    | 37 MB/s     | 49 MB/s     | 1054 MB/s   | 1869 MB/s   | 16.47 MB | 16.47 MB |
+| 12    | 34 MB/s     | 46 MB/s     | 1070 MB/s   | 1762 MB/s   | 16.45 MB | 16.46 MB |
+| 13    | 40 MB/s     | 20 MB/s     | 1047 MB/s   | 1867 MB/s   | 16.65 MB | 16.38 MB |
+| 14    | 22 MB/s     | 16 MB/s     | 1045 MB/s   | 1793 MB/s   | 16.54 MB | 16.24 MB |
+| 15    | 13 MB/s     | 10 MB/s     | 1060 MB/s   | 1787 MB/s   | 16.44 MB | 16.18 MB |
+| 16    | 7.6 MB/s    | 11 MB/s     | 1148 MB/s   | 1977 MB/s   | 15.59 MB | 15.59 MB |
+| 17    | 4.8 MB/s    | 7.5 MB/s    | 1117 MB/s   | 1995 MB/s   | 15.58 MB | 15.59 MB |
+| 18    | 4.0 MB/s    | 6.3 MB/s    | 1134 MB/s   | 1989 MB/s   | 15.54 MB | 15.53 MB |
+| 19    | 3.0 MB/s    | 4.5 MB/s    | 1134 MB/s   | 1917 MB/s   | 15.51 MB | 15.51 MB |
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
-Deflate decompression is about 8–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.91 MB vs zlib's 20.23 MB; level 6: 18.26 vs 18.40 MB; level 9: 18.23 vs 18.32 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
+Deflate decompression is about 12–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.93 MB vs zlib's 20.25 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.24 vs 18.33 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
 
-Zstandard compression runs at 50–71% of libzstd's speed at levels 1–12 and 62–89% at levels 16–19. Levels 13–15 are faster than libzstd but 1.5–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 5% smaller. Decompression runs at about 60% of libzstd's speed (47–67% across levels), 30–55% faster than our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
+Zstandard compression runs at 62–76% of libzstd's speed at levels 1–12 and 63–69% at levels 16–19. Levels 13–15 are faster than libzstd but 1.6–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 6% smaller. Decompression runs at about 60% of libzstd's speed (56–77% across levels), 1.3 to 2 times as fast as our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
 
 Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
 
