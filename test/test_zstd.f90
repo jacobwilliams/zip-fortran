@@ -5,10 +5,11 @@
 module test_zstd
     use testdrive, only: new_unittest, unittest_type, error_type, check, test_failed
     use zip_kinds, only: int8, int32, int64
-    use zip_errors, only: zip_error, ZIP_OK, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, ZIP_ERR_ARGUMENT, ZIP_ERR_CRC
+    use zip_errors, only: zip_error, ZIP_OK, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, ZIP_ERR_ARGUMENT, ZIP_ERR_CRC, ZIP_ERR_IO
     use zip_bytes, only: to_int8, string_to_bytes
-    use zip_stream, only: memory_source, memory_sink
+    use zip_stream, only: memory_source, memory_sink, byte_source
     use zip_xxhash64, only: xxh64, xxh64_state
+    use zip_fse, only: fse_normalize, fse_optimal_table_log, fse_write_ncount, fse_read_ncount, fse_ncount_bound
     use zip_zstd_encode, only: zstd_compress
     use zip_zstd_decode, only: zstd_decompress
     use fixture_data, only: fixture, big_data, binary_data, hello_text
@@ -16,6 +17,12 @@ module test_zstd
     private
 
     public :: collect_zstd_tests
+
+    !> A source whose reads fail.
+    type, extends(byte_source) :: failing_source
+    contains
+        procedure :: read => failing_read
+    end type failing_source
 
 contains
 
@@ -25,10 +32,13 @@ contains
         testsuite = [ &
             new_unittest('xxh64-vectors', test_xxh64), &
             new_unittest('xxh64-streaming', test_xxh64_streaming), &
+            new_unittest('fse-normalize', test_fse_normalize), &
             new_unittest('decode-libzstd-frames', test_decode_fixtures), &
             new_unittest('decode-no-content-size', test_decode_no_size), &
             new_unittest('decode-multiple-frames', test_decode_multi), &
             new_unittest('decode-damaged-frames', test_decode_bad), &
+            new_unittest('decode-malformed-blocks', test_decode_malformed), &
+            new_unittest('decode-read-error', test_decode_read_error), &
             new_unittest('decode-truncated-every-length', test_truncated), &
             new_unittest('decode-corrupted-bytes', test_corrupted), &
             new_unittest('round-trip-small', test_small), &
@@ -36,6 +46,7 @@ contains
             new_unittest('round-trip-short-periods', test_short_periods), &
             new_unittest('round-trip-streamed', test_streamed), &
             new_unittest('compresses', test_compresses), &
+            new_unittest('block-shapes', test_block_shapes), &
             new_unittest('content-size-mismatch', test_size_mismatch), &
             new_unittest('bad-level', test_bad_level) ]
     end subroutine collect_zstd_tests
@@ -317,6 +328,116 @@ contains
         call check(error, err%code == ZIP_OK .and. size(out) == 0, 'no input: no frames, no output')
     end subroutine test_decode_bad
 
+    !> Hand-made frames, each with one defect in a compressed block (or the
+    !> frame around it): the decoder names it. Also a valid block with
+    !> literals and no sequences.
+    subroutine test_decode_malformed(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer(int8), allocatable :: out(:)
+        type(zip_error) :: err
+        integer :: k
+        ! Bytes in decimal. Literals sections: 1 raw literal 'A' (header
+        ! 8 = 1 << 3); compressed literals headers for 10 literals in 1
+        ! stream with 2 or 3 bytes in all (162 128 0, 162 192 0), and in 4
+        ! streams with 7 or 12 bytes (166 192 1, 166 0 3). Huffman table
+        ! 128 16: two symbols of weight 1 (1-bit codes). Sequences sections
+        ! with RLE tables (modes 84): literal-length, offset and
+        ! match-length codes, then the bit stream (1: no bits).
+
+        ! Frame headers and block types.
+        call expect([192, 0, 0, 0, 0, 0, 0, 0, 0, 128], 'frame content size too large')
+        call expect([64, 0, 0, 0, 97, 9, 0, [(65, k = 1, 300)]], &
+                    'frame is longer than its declared content size')
+        call expect([32, 5, 43, 0, 0], 'truncated RLE block')
+        ! Literals sections.
+        call expect(cblock([integer ::]), 'empty compressed block')
+        call expect(cblock([4]), 'truncated literals header')
+        call expect(cblock([12, 0]), 'truncated literals header')
+        call expect(cblock([41]), 'truncated RLE literals')
+        call expect(cblock([2, 0, 0, 0]), 'truncated literals header')
+        call expect(cblock([54, 128, 2, 0, 0]), 'too few literals for 4 streams')
+        ! Huffman tables and streams.
+        call expect(cblock([162, 128, 0, 255, 0]), 'truncated Huffman weights')
+        call expect(cblock([162, 192, 0, 130, 0, 0]), 'Huffman weights are all zero')
+        call expect(cblock([162, 128, 0, 129, 204]), 'Huffman code too long')
+        call expect(cblock([162, 128, 0, 128, 16]), 'empty bit stream')
+        call expect(cblock([166, 192, 1, 128, 16, 0, 0, 0, 0, 0]), 'truncated Huffman streams')
+        call expect(cblock([166, 0, 3, 128, 16, 100, 0, 1, 0, 1, 0, 1, 1, 1, 1]), &
+                    'invalid Huffman jump table')
+        ! Sequences sections.
+        call expect(cblock([8, 65]), 'missing sequences section')
+        call expect(cblock([8, 65, 200]), 'truncated sequences header')
+        call expect(cblock([8, 65, 255, 0]), 'truncated sequences header')
+        call expect(cblock([8, 65, 1]), 'truncated sequences header')
+        call expect(cblock([8, 65, 1, 64]), 'truncated RLE sequence table')
+        call expect(cblock([8, 65, 1, 192]), 'repeated sequence table without a previous one')
+        ! No literals, then repeat code 3: the first repeat offset (1) minus 1.
+        call expect(cblock([8, 65, 1, 84, 0, 1, 0, 3]), 'repeat offset of zero')
+        ! 1 KiB window: 1024 RLE literals, a 4-byte match after the first
+        ! one, then 1023 more literals.
+        call expect([0, 0, 77, 0, 0, 5, 64, 65, 1, 84, 1, 0, 0, 1], &
+                    'block output larger than the maximum block size')
+        if (allocated(error)) return
+
+        ! Valid: a compressed block of one literal and no sequences (1 KiB
+        ! window, no content size).
+        call decode(frame_of([0, 0, 29, 0, 0, 8, 65, 0]), out, err)
+        call check(error, err%ok() .and. size(out) == 1, 'literals only'); if (allocated(error)) return
+        call check(error, out(1) == 65_int8, 'literals only: the literal')
+
+    contains
+
+        !> A frame (single segment, content size 200) of one last compressed
+        !> block with this content.
+        function cblock(body) result(b)
+            integer, intent(in) :: body(:)  !! the block's content, bytes 0..255
+            integer, allocatable :: b(:)
+            integer :: h
+            h = 5 + 8 * size(body)
+            b = [32, 200, iand(h, 255), shiftr(h, 8), 0, body]
+        end function cblock
+
+        !> Decoding the frame with this header and content must fail with
+        !> a message containing `what`.
+        subroutine expect(rest, what)
+            integer, intent(in) :: rest(:)  !! frame after the magic number, bytes 0..255
+            character(len=*), intent(in) :: what  !! expected message
+            if (allocated(error)) return
+            call decode(frame_of(rest), out, err)
+            call check(error, err%code == ZIP_ERR_FORMAT .and. index(err%message, what) > 0, &
+                       what//' (got: '//err%message//')')
+        end subroutine expect
+
+    end subroutine test_decode_malformed
+
+    !> The magic number, then these bytes.
+    function frame_of(rest) result(b)
+        integer, intent(in) :: rest(:)  !! bytes 0..255
+        integer(int8), allocatable :: b(:)
+        b = to_int8([40, 181, 47, 253, rest])
+    end function frame_of
+
+    !> A failing source: the decoder reports its error.
+    subroutine test_decode_read_error(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        type(failing_source) :: src
+        type(memory_sink) :: snk
+        type(zip_error) :: err
+        call zstd_decompress(src, snk, err)
+        call check(error, err%code, ZIP_ERR_IO, 'read error passed on')
+    end subroutine test_decode_read_error
+
+    !> Read nothing and fail.
+    subroutine failing_read(self, buf, n, err)
+        class(failing_source), intent(inout) :: self  !! the source
+        integer(int8), intent(out) :: buf(:)  !! not written
+        integer, intent(out) :: n  !! 0
+        type(zip_error), intent(inout) :: err  !! set to an I/O error
+        n = 0
+        if (.false.) buf(1) = 0
+        call err%set(ZIP_ERR_IO, 'test read failure')
+    end subroutine failing_read
+
     !> A frame cut at any length is an error, never a crash. Cuts between
     !> frames are valid input and give the frames before the cut.
     subroutine test_truncated(error)
@@ -439,6 +560,8 @@ contains
         call round_trip(error, b, 2, 'streamed', streamed=.true.); if (allocated(error)) return
         ! Levels 5 and 6 (row match finder, 2 MiB window) slide after about 4 MiB.
         b = [b, text_bytes(2700000, 4)]
+        ! Over the window (512 KiB) plus 4 MiB: the decoder slides its output.
+        call round_trip(error, b, 1, 'streamed', streamed=.true.); if (allocated(error)) return
         call round_trip(error, b, 5, 'streamed', streamed=.true.); if (allocated(error)) return
         call round_trip(error, b, 6, 'streamed', streamed=.true.)
     end subroutine test_streamed
@@ -472,6 +595,43 @@ contains
         call check(error, err%code, ZIP_ERR_ARGUMENT, 'longer than declared')
     end subroutine test_size_mismatch
 
+    !> Blocks of unusual shapes round-trip: literals from small alphabets
+    !> (small Huffman tables, written with 4-bit weights or all of one
+    !> weight), over 4095 raw literals in a compressed block, literals of
+    !> one byte, and over 32511 sequences in one block.
+    subroutine test_block_shapes(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer(int8), allocatable :: b(:), r(:)
+        integer :: alphabet(3) = [2, 8, 16], k
+        do k = 1, size(alphabet)
+            b = to_int8(mod(iand(int(random_bytes(20000, k)), 255), alphabet(k)))
+            call round_trip(error, b, 3, 'small alphabet'); if (allocated(error)) return
+        end do
+        ! Random literals (not worth a Huffman code), then a match of all of them.
+        r = random_bytes(6000, 4)
+        call round_trip(error, [r, r], 1, '6000 raw literals'); if (allocated(error)) return
+        ! A random block, then slices of it each after a 'z': literals that
+        ! are all one byte.
+        r = random_bytes(131072, 6)
+        deallocate(b)
+        allocate(b(200 * 501))
+        do k = 0, 199
+            b(501 * k + 1) = 122_int8
+            b(501 * k + 2:501 * k + 501) = r(mod(k * 104729, 130500) + 1:mod(k * 104729, 130500) + 500)
+        end do
+        call round_trip(error, [r, b], 19, 'RLE literals'); if (allocated(error)) return
+        ! Units [i, c, c, c], with c changing every 256 units: one literal and a
+        ! 3-byte match at offset 4 each, and no longer match anywhere, so a
+        ! block has more than 32512 sequences.
+        deallocate(b)
+        allocate(b(4 * 32768))
+        do k = 0, 32767
+            b(4 * k + 1) = to_int8(iand(k, 255))
+            b(4 * k + 2:4 * k + 4) = to_int8(shiftr(k, 8))
+        end do
+        call round_trip(error, b, 19, 'many sequences')
+    end subroutine test_block_shapes
+
     !> Levels outside 1..19 are rejected.
     subroutine test_bad_level(error)
         type(error_type), allocatable, intent(out) :: error  !! set if the test fails
@@ -484,5 +644,116 @@ contains
         call zstd_compress(src, snk, 20, err)
         call check(error, err%code, ZIP_ERR_ARGUMENT, 'level 20')
     end subroutine test_bad_level
+
+    ! ------------------------------------------------------------------------
+    ! FSE tables
+    ! ------------------------------------------------------------------------
+
+    !> Normalizing symbol counts to a table: the shapes that take each path
+    !> of the second method (many symbols of about equal, low counts), then
+    !> random distributions, both at the accuracy log the encoder chooses
+    !> and at the smallest one with room for every symbol.
+    subroutine test_fse_normalize(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer :: count(0:63), i, k, ns, tl, total, shape
+        integer(int64) :: seed
+        character(len=40) :: what
+
+        ! All 22 symbols rare: each gets 1, the most frequent the rest.
+        count = 0
+        count(0:21) = 50
+        call check_normalize(error, count, 21, 5, 'm2: every symbol rare'); if (allocated(error)) return
+        ! One frequent symbol among 28 rare ones (a second, lower threshold).
+        count(0:28) = 50
+        count(0) = 385
+        call check_normalize(error, count, 28, 5, 'm2: one frequent symbol'); if (allocated(error)) return
+        ! 32 symbols at accuracy log 5: one slot each.
+        count(0:31) = 52
+        call check_normalize(error, count, 31, 5, 'm2: one slot each'); if (allocated(error)) return
+        ! 22 rare symbols with gaps between them: the rest goes round them.
+        count = 0
+        count(0:42:2) = 50
+        call check_normalize(error, count, 42, 5, 'm2: rare symbols with gaps'); if (allocated(error)) return
+
+        seed = 12345
+        do i = 1, 3000
+            ns = 2 + int(mod(next(seed), 62_int64))
+            shape = int(mod(next(seed), 4_int64))
+            count = 0
+            do k = 0, ns - 1
+                select case (shape)
+                case (0)    ! all rare
+                    count(k) = 1 + int(mod(next(seed), 5_int64))
+                case (1)    ! skewed, with gaps
+                    count(k) = int(mod(next(seed), 200_int64))
+                    if (mod(next(seed), 3_int64) == 0) count(k) = 0
+                case (2)    ! one dominant symbol
+                    count(k) = merge(1000, 1 + int(mod(next(seed), 3_int64)), k == 0)
+                case default
+                    count(k) = 1 + int(mod(next(seed), 40_int64))
+                end select
+            end do
+            count(ns - 1) = max(count(ns - 1), 1)
+            total = sum(count)
+            write(what, '(a,i0)') 'random distribution ', i
+            ! As the encoder chooses it, then as small as possible.
+            tl = fse_optimal_table_log(5 + int(mod(next(seed), 5_int64)), total, ns - 1)
+            call check_normalize(error, count, ns - 1, tl, trim(what)); if (allocated(error)) return
+            tl = max(5, ceiling(log(real(count_nonzero(count))) / log(2.0)))
+            if (tl <= 9) call check_normalize(error, count, ns - 1, tl, trim(what)//', smallest log')
+            if (allocated(error)) return
+        end do
+
+    contains
+
+        !> Next value of a 31-bit linear congruential generator.
+        integer(int64) function next(x)
+            integer(int64), intent(inout) :: x  !! the state
+            x = mod(x * 1103515245_int64 + 12345_int64, 2147483648_int64)
+            next = shiftr(x, 8)
+        end function next
+
+        !> Number of symbols that occur.
+        integer function count_nonzero(c)
+            integer, intent(in) :: c(0:)  !! the counts
+            integer :: j
+            count_nonzero = 0
+            do j = 0, size(c) - 1
+                if (c(j) /= 0) count_nonzero = count_nonzero + 1
+            end do
+        end function count_nonzero
+
+    end subroutine test_fse_normalize
+
+    !> Normalize `count` to accuracy log `tl`, check that the result is a
+    !> valid distribution for it (fills the table; every symbol present,
+    !> and only those, gets a share), and that its written description
+    !> reads back the same.
+    subroutine check_normalize(error, count, max_symbol, tl, what)
+        type(error_type), allocatable, intent(out) :: error  !! set if the check fails
+        integer, intent(in) :: count(0:)  !! symbol counts
+        integer, intent(in) :: max_symbol  !! largest symbol (count(max_symbol) > 0)
+        integer, intent(in) :: tl  !! accuracy log
+        character(len=*), intent(in) :: what  !! description for messages
+        integer :: norm(0:63), back(0:63), total, n, mx, tl_back, used, s
+        integer(int8) :: desc(fse_ncount_bound)
+        logical :: ok
+        total = sum(count(0:max_symbol))
+        call fse_normalize(count, total, tl, max_symbol, total >= 2048, norm, ok)
+        call check(error, ok, what//': normalized'); if (allocated(error)) return
+        if (count(max_symbol) == total) return   ! one symbol: RLE, left to the caller
+        call check(error, sum(abs(norm(0:max_symbol))), 2**tl, what//': fills the table')
+        if (allocated(error)) return
+        do s = 0, max_symbol
+            call check(error, (norm(s) /= 0) .eqv. (count(s) /= 0), what//': symbols present')
+            if (allocated(error)) return
+        end do
+        call fse_write_ncount(norm, max_symbol, tl, desc, n)
+        mx = 63
+        call fse_read_ncount(desc, 1, n, 9, back, mx, tl_back, used, ok)
+        call check(error, ok .and. used == n .and. tl_back == tl .and. mx == max_symbol, what//': description read')
+        if (allocated(error)) return
+        call check(error, all(back(0:max_symbol) == norm(0:max_symbol)), what//': description round trip')
+    end subroutine check_normalize
 
 end module test_zstd

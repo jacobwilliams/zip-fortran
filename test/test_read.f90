@@ -234,10 +234,33 @@ contains
         character(len=:), allocatable :: s, msg
         integer :: ist
         type(zip_error) :: err
+        type(zip_entry) :: e
 
         call check(error, z%count(), 0, 'count when closed'); if (allocated(error)) return
         call z%extract('hello.txt', to_string=s, stat=ist)
         call check(error, ist, ZIP_ERR_ARGUMENT, 'extract when closed'); if (allocated(error)) return
+        call check(error, z%find('hello.txt'), 0, 'find when closed'); if (allocated(error)) return
+        call z%extract(1, to_string=s, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'extract index when closed'); if (allocated(error)) return
+        call z%get_entry(1, e, stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'get_entry when closed'); if (allocated(error)) return
+        call z%test(stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'test when closed'); if (allocated(error)) return
+        call z%extract_all('unused', stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'extract_all when closed'); if (allocated(error)) return
+        call z%commit(stat=ist, errmsg=msg)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'commit when closed'); if (allocated(error)) return
+        call check(error, msg, 'invalid argument: archive is not open', 'commit message'); if (allocated(error)) return
+        call z%add_string('a.txt', 'a', stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'add when closed'); if (allocated(error)) return
+        call z%remove('a.txt', stat=ist)
+        call check(error, ist, ZIP_ERR_ARGUMENT, 'remove when closed'); if (allocated(error)) return
+        ! Every code has a name.
+        do ist = ZIP_OK, ZIP_ERR_UNSAFE_PATH + 1
+            msg = zip_error_name(ist)
+            call check(error, len(msg) > 0, 'error name'); if (allocated(error)) return
+        end do
+        call check(error, zip_error_name(ZIP_ERR_UNSAFE_PATH + 1), 'unknown error'); if (allocated(error)) return
         call z%open(fixture('does-not-exist.zip'), stat=ist, errmsg=msg)
         call check(error, ist, ZIP_ERR_IO, 'missing file'); if (allocated(error)) return
         call check(error, .not. z%is_open(), 'not open after failure'); if (allocated(error)) return
