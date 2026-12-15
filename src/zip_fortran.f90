@@ -9,10 +9,11 @@ module zip_fortran
     use zip_format, only: zip_datetime
     use zip_crc32, only: crc32_update, crc32_string
     use zip_archives, only: zip_archive, zip_entry
+    use zip_codecs, only: zstd_compress_bytes, zstd_decompress_bytes, deflate_bytes, inflate_bytes
     implicit none
     private
 
-    character(len=*), parameter, public :: zip_fortran_version = '0.1.0'
+    character(len=*), parameter, public :: zip_fortran_version = '0.6.0'
 
     ! types
     public :: zip_archive, zip_entry, zip_datetime, zip_error
@@ -24,5 +25,7 @@ module zip_fortran
     public :: zip_error_name
     ! checksums
     public :: crc32_update, crc32_string
+    ! compressing and decompressing arrays in memory
+    public :: zstd_compress_bytes, zstd_decompress_bytes, deflate_bytes, inflate_bytes
 
 end module zip_fortran

@@ -1,5 +1,5 @@
 name = "zip-fortran"
-version = "0.1.0"
+version = "0.6.0"
 license = "BSD-3-Clause"
 author = "Jacob Williams"
 maintainer = "jacobwilliams@users.noreply.github.com"

@@ -135,7 +135,8 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_errors` | Error codes, `zip_error` type, message helpers |
 | `zip_bytes` | Little-endian get/put, byte/string conversion, positioned file reads (`read_at`) |
 | `zip_crc32` | Table-driven CRC-32 using slicing-by-16 |
-| `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations; codecs use these and know nothing about archives |
+| `zip_stream` | Abstract `byte_source`/`byte_sink`, with file and memory implementations (including `array_source`, which reads the caller's array in place); codecs use these and know nothing about archives |
+| `zip_codecs` | Whole arrays in memory: `zstd_compress_bytes`, `zstd_decompress_bytes`, `deflate_bytes`, `inflate_bytes`; output allocated once at its final size when known |
 | `zip_inflate` | Streaming DEFLATE decoder (RFC 1951) with fast lookup tables, bounds-checked |
 | `zip_huffman` | DEFLATE tables shared by both codecs; length-limited Huffman code construction |
 | `zip_deflate` | LZ77 with hash chains (4-byte multiplicative hash, zlib's level table, greedy or lazy matching), stored, fixed or dynamic blocks, levels 0–9 |

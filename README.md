@@ -104,6 +104,24 @@ call z%close()                                ! or z%commit() to save and keep g
 
 Unchanged entries are copied as they are, without being recompressed. `call z%close(discard=.true.)` drops all the changes.
 
+### Compressing arrays in memory
+
+The codecs can also be used on their own, without an archive. Each one takes an array and returns a new array:
+
+```fortran
+use zip_fortran
+integer(int8), allocatable :: data(:), frame(:), back(:)
+type(zip_error) :: err
+
+call zstd_compress_bytes(data, frame, 3, err)    ! one Zstandard frame, level 1..19
+call zstd_decompress_bytes(frame, back, err)     ! any number of frames
+call deflate_bytes(data, frame, 6, err)          ! raw DEFLATE, level 0..9
+call inflate_bytes(frame, back, err, expected=size(data, kind=int64))
+if (.not. err%ok()) print *, err%message
+```
+
+The input is read where it is, without a copy. The output is allocated once, at its final size, when that is known. That size comes from the optional `expected` argument or, for Zstandard, from the size recorded in the frame. `expected` only decides how the output is allocated. Check `size(back)` to confirm the size. On failure the output is empty.
+
 ### Errors
 
 Every operation that can fail takes optional `stat` and `errmsg` arguments. `stat` is `ZIP_OK` on success, or one of the `ZIP_ERR_*` codes: `ZIP_ERR_IO`, `ZIP_ERR_NOT_ZIP`, `ZIP_ERR_FORMAT`, `ZIP_ERR_UNSUPPORTED`, `ZIP_ERR_CRC`, `ZIP_ERR_NOT_FOUND`, `ZIP_ERR_ARGUMENT`, `ZIP_ERR_LIMIT` or `ZIP_ERR_UNSAFE_PATH`. `z%last_error()` returns the most recent error.
