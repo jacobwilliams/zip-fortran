@@ -1,7 +1,13 @@
 !> CRC-32 (ISO-HDLC / ZIP / zlib: reflected polynomial 0xEDB88320).
 !>
-!> Uses slicing-by-16: sixteen 256-entry tables let the main loop consume
-!> 16 bytes per iteration. All tables are compile-time constants (no lazy
+!> Pieces of 512 bytes or more use the Chorba method (arXiv 2412.16398, as
+!> zlib-ng's generic `crc32_chorba_small_nondestructive`): the CRC
+!> polynomial divides a sparse polynomial, so 64-bit words of input are
+!> folded into the next 40 bytes with XORs and logical shifts alone, about
+!> twice as fast as tables. The
+!> last 41 to 72 bytes, shorter pieces, and big-endian machines use
+!> slicing-by-16: sixteen 256-entry tables let the loop consume 16 bytes
+!> per iteration. All tables are compile-time constants (no lazy
 !> initialization), so the module is thread-safe.
 !>
 !> CRC values are passed as int64 in the range 0..2**32-1. Start with 0 and
@@ -19,6 +25,12 @@ module zip_crc32
     public :: crc32_string
 
     integer, private :: j
+
+    !> Shortest piece for which the Chorba method is faster (measured: the
+    !> two are equal at about 384 bytes).
+    integer, parameter :: chorba_min = 512
+    logical, parameter :: little_endian = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1
+    integer(int64), parameter :: mask32 = int(z'FFFFFFFF', int64)
 
     integer(int32), parameter :: poly = int(z'EDB88320', int32)
 
@@ -57,11 +69,21 @@ contains
         integer(int64), intent(in) :: crc  !! CRC so far (0 to start)
         integer(int8), intent(in) :: buf(:)  !! next bytes of data
         integer(int64) :: crc_out
+        if (little_endian .and. size(buf) >= chorba_min) then
+            crc_out = crc32_chorba(crc, buf, size(buf))
+        else
+            crc_out = iand(int(not(slice16(not(u32_to_i32(crc)), buf)), int64), mask32)
+        end if
+    end function crc32_update
 
-        integer(int32) :: c, one
+    !> Advance the CRC register `c` (the inverted CRC) over `buf` with
+    !> slicing-by-16, then byte by byte.
+    pure integer(int32) function slice16(c0, buf) result(c)
+        integer(int32), intent(in) :: c0  !! the register before buf
+        integer(int8), intent(in) :: buf(:)  !! the bytes
+        integer(int32) :: one
         integer :: i, n
-
-        c = not(u32_to_i32(crc))
+        c = c0
         n = size(buf)
         i = 1
         do while (i + 15 <= n)
@@ -77,7 +99,6 @@ contains
             c = ieor(shiftr(c, 8), t0(iand(ieor(c, b(i)), 255_int32)))
             i = i + 1
         end do
-        crc_out = iand(int(not(c), int64), int(z'FFFFFFFF', int64))
 
     contains
 
@@ -87,7 +108,313 @@ contains
             b = iand(int(buf(k), int32), 255_int32)
         end function b
 
-    end function crc32_update
+    end function slice16
+
+    !> CRC-32 by the Chorba method, for pieces of more than 72 bytes on
+    !> little-endian machines. Each 64-bit word of input, XORed with what
+    !> earlier words fold into it (next1..next5), is spread into the
+    !> following 40 bytes by the shifts of `NEXT_ROUND`; at the end the
+    !> remaining state sits in the last 41..72 bytes, whose plain CRC
+    !> (from a zero register) is the answer. The first loop does 320 bytes
+    !> per step with the reference's precomputed combinations (chorba1..8),
+    !> the second 32. Transcribed mechanically from zlib-ng.
+    !>
+    !> `buf` is explicit-shape, not a contiguous assumed-shape array: the
+    !> loads need unit stride to be fast (4 GB/s without it, 11 with), and
+    !> gfortran's -fcheck=all warns of an array temporary at every call to
+    !> a `contiguous` dummy from an assumed-shape actual, even one that is
+    !> contiguous and is not copied.
+    pure function crc32_chorba(crc, buf, n) result(crc_out)
+        integer(int64), intent(in) :: crc  !! CRC so far
+        integer, intent(in) :: n  !! number of bytes (more than 72)
+        integer(int8), intent(in) :: buf(n)  !! next bytes of data
+        integer(int64) :: crc_out
+        integer(int64) :: next1, next2, next3, next4, next5, in1, in2, in3, in4
+        integer(int64) :: chorba1, chorba2, chorba3, chorba4, chorba5, chorba6, chorba7, chorba8
+        integer(int64) :: a1, a2, a3, a4, b1, b2, b3, b4, c1, c2, c3, c4, d1, d2, d3, d4
+        integer(int64) :: fin(9)
+        integer(int8) :: fb(72)
+        integer :: i, r
+        next1 = iand(int(not(u32_to_i32(crc)), int64), mask32)
+        next2 = 0
+        next3 = 0
+        next4 = 0
+        next5 = 0
+        i = 0
+        do while (i + 256 + 40 + 32 + 32 < n)
+            chorba1 = ieor(ld(buf, i), next1)
+            chorba2 = ieor(ld(buf, i + 8), next2)
+            chorba3 = ieor(ld(buf, i + 16), next3)
+            chorba4 = ieor(ld(buf, i + 24), next4)
+            chorba5 = ieor(ld(buf, i + 32), next5)
+            chorba6 = ld(buf, i + 40)
+            chorba7 = ieor(ld(buf, i + 48), chorba1)
+            chorba8 = ieor(ld(buf, i + 56), chorba2)
+            i = i + 64
+            in1 = ieor(ld(buf, i), chorba3)
+            in2 = ieor(ieor(ld(buf, i + 8), chorba4), chorba1)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ld(buf, i + 16), a1), chorba5), chorba2), chorba1)
+            in4 = ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), a2), b1), chorba6), chorba3), chorba2)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next5 = 0
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba7), chorba4), chorba3)
+            in2 = ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba8), chorba5), chorba4)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba6), chorba5)
+            in4 = ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), chorba7), chorba6)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba8), chorba7), chorba1)
+            in2 = ieor(ieor(ieor(ld(buf, i + 8), next2), chorba8), chorba2)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba3)
+            in4 = ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), chorba4)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ld(buf, i), next1), chorba5), chorba1)
+            in2 = ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba6), chorba2), chorba1)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba7), chorba3), chorba2), chorba1)
+            in4 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), chorba8), chorba4), chorba3), chorba2)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba5), chorba4), chorba3), chorba1)
+            in2 = ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba6), chorba5), chorba4), chorba1), chorba2)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba7), chorba6), chorba5), chorba2), chorba3)
+            in4 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), &
+                chorba8), chorba7), chorba6), chorba3), chorba4), chorba1)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba8), chorba7), chorba4), chorba5), chorba2), chorba1)
+            in2 = ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba8), chorba5), chorba6), chorba3), chorba2)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba7), chorba6), chorba4), chorba3), chorba1)
+            in4 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), &
+                chorba8), chorba7), chorba5), chorba4), chorba2), chorba1)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba8), chorba6), chorba5), chorba3), chorba2), chorba1)
+            in2 = ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba7), chorba6), chorba4), chorba3), chorba2)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba8), chorba7), chorba5), chorba4), chorba3)
+            in4 = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), chorba8), chorba6), chorba5), chorba4)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+            in1 = ieor(ieor(ieor(ieor(ld(buf, i), next1), chorba7), chorba6), chorba5)
+            in2 = ieor(ieor(ieor(ieor(ld(buf, i + 8), next2), chorba8), chorba7), chorba6)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ieor(ieor(ld(buf, i + 16), next3), a1), chorba8), chorba7)
+            in4 = ieor(ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1), chorba8)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+        end do
+        do while (i + 40 + 32 < n)
+            in1 = ieor(ld(buf, i), next1)
+            in2 = ieor(ld(buf, i + 8), next2)
+            a1 = ieor(shiftl(in1, 17), shiftl(in1, 55))
+            a2 = ieor(ieor(shiftr(in1, 47), shiftr(in1, 9)), shiftl(in1, 19))
+            a3 = ieor(shiftr(in1, 45), shiftl(in1, 44))
+            a4 = shiftr(in1, 20)
+            b1 = ieor(shiftl(in2, 17), shiftl(in2, 55))
+            b2 = ieor(ieor(shiftr(in2, 47), shiftr(in2, 9)), shiftl(in2, 19))
+            b3 = ieor(shiftr(in2, 45), shiftl(in2, 44))
+            b4 = shiftr(in2, 20)
+            in3 = ieor(ieor(ld(buf, i + 16), next3), a1)
+            in4 = ieor(ieor(ieor(ld(buf, i + 24), next4), a2), b1)
+            c1 = ieor(shiftl(in3, 17), shiftl(in3, 55))
+            c2 = ieor(ieor(shiftr(in3, 47), shiftr(in3, 9)), shiftl(in3, 19))
+            c3 = ieor(shiftr(in3, 45), shiftl(in3, 44))
+            c4 = shiftr(in3, 20)
+            d1 = ieor(shiftl(in4, 17), shiftl(in4, 55))
+            d2 = ieor(ieor(shiftr(in4, 47), shiftr(in4, 9)), shiftl(in4, 19))
+            d3 = ieor(shiftr(in4, 45), shiftl(in4, 44))
+            d4 = shiftr(in4, 20)
+            next1 = ieor(next5, ieor(a3, ieor(b2, c1)))
+            next2 = ieor(a4, ieor(b3, ieor(c2, d1)))
+            next3 = ieor(b4, ieor(c3, d2))
+            next4 = ieor(c4, d3)
+            next5 = d4
+            i = i + 32
+        end do
+        ! The last 41..72 bytes, with the folded state XORed into their first 40.
+        r = n - i
+        fb = 0_int8
+        fb(1:r) = buf(i + 1:n)
+        fin = transfer(fb, fin)
+        fin(1) = ieor(fin(1), next1)
+        fin(2) = ieor(fin(2), next2)
+        fin(3) = ieor(fin(3), next3)
+        fin(4) = ieor(fin(4), next4)
+        fin(5) = ieor(fin(5), next5)
+        fb = transfer(fin, fb)
+        crc_out = iand(int(not(slice16(0_int32, fb(1:r))), int64), mask32)
+    end function crc32_chorba
+
+    !> The 8 bytes at buf(i+1:i+8) as a little-endian integer. (Through a
+    !> fixed-size array: `transfer` of the slice itself can compile to a
+    !> memcpy call.)
+    pure integer(int64) function ld(buf, i)
+        integer(int8), intent(in), contiguous :: buf(:)  !! the bytes
+        integer, intent(in) :: i  !! 0-based offset
+        integer(int8) :: b8(8)
+        b8 = buf(i + 1:i + 8)
+        ld = transfer(b8, 0_int64)
+    end function ld
 
     !> CRC-32 of a character string (one byte per character).
     pure function crc32_string(s, crc) result(crc_out)

@@ -196,7 +196,7 @@ Zstandard:
 
 "Read" is decompressing and checking the CRC (`test`), without writing the output anywhere.
 
-Deflate decompression is about 12–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.93 MB vs zlib's 20.25 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.24 vs 18.33 MB). zlib's CRC-32 uses hardware instructions, while ours is a portable slicing-by-16 table lookup.
+Deflate decompression is about 12–14% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.93 MB vs zlib's 20.25 MB; level 6: 18.27 vs 18.41 MB; level 9: 18.24 vs 18.33 MB). zlib's CRC-32 uses hardware instructions, while ours is portable Fortran: the Chorba method (shifts and XORs of 64-bit words, about 13 GB/s) for pieces of 512 bytes or more, and slicing-by-16 table lookups for shorter ones.
 
 Zstandard compression runs at 62–76% of libzstd's speed at levels 1–12 and 63–69% at levels 16–19. Levels 13–15 are faster than libzstd but 1.6–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 6% smaller. Decompression runs at about 60% of libzstd's speed (56–77% across levels), 1.3 to 2 times as fast as our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
 
