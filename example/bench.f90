@@ -7,7 +7,11 @@
 !>  * write_N: add_file(FILE, level=N) into OUTDIR/bench_N.zip, including close
 !>  * read_N: test() of that archive (inflate and CRC check, nothing written)
 !>  * extract_N: extract to OUTDIR/bench_N.out
-!>  * zwrite_N, zread_N, zextract_N: the same with method=zip_method_zstd
+!>  * decompress_N: inflate_bytes on the entry's raw compressed data, held
+!>    in memory (no CRC; test/bench/bench.py decodes the same bytes with
+!>    zlib and libzstd)
+!>  * zwrite_N, zread_N, zextract_N, zdecompress_N: the same with
+!>    method=zip_method_zstd (zstd_decompress_bytes)
 !> Each is the fastest of several runs (one write at Zstandard levels 16-19).
 program bench
     use, intrinsic :: iso_fortran_env, only: int8, int64, real64, output_unit
@@ -19,7 +23,8 @@ program bench
     integer :: i
     integer, parameter :: zstd_levels(*) = [(i, i = 1, 19)]  ! Zstandard
     character(len=:), allocatable :: outdir, file, zipname
-    integer(int8), allocatable :: data(:)
+    integer(int8), allocatable :: data(:), raw(:), out(:)
+    type(zip_error) :: cerr
     integer(int64) :: n, crc
     type(zip_archive) :: z
     type(zip_entry) :: e
@@ -86,6 +91,20 @@ program bench
         end do
         call report(prefix//'extract_'//trim(tag), best, e%compressed_size, n)
         call z%close()
+        raw = raw_entry(zipname, e%compressed_size)
+        best = huge(1.0_real64)
+        do r = 1, repeats
+            t = now()
+            if (method == zip_method_zstd) then
+                call zstd_decompress_bytes(raw, out, cerr, expected=n)
+            else
+                call inflate_bytes(raw, out, cerr, expected=n)
+            end if
+            best = min(best, now() - t)
+            if (.not. cerr%ok() .or. size(out, kind=int64) /= n) error stop 'decompression failed'
+            deallocate(out)
+        end do
+        call report(prefix//'decompress_'//trim(tag), best, e%compressed_size, n)
     end do
 
 contains
@@ -106,6 +125,28 @@ contains
         integer(int64), intent(in) :: bytes_out  !! bytes produced
         write(output_unit, '(a,1x,es12.5,1x,i0,1x,i0)') name, seconds, bytes_in, bytes_out
     end subroutine report
+
+    !> The compressed data of the first entry of a one-entry archive: it
+    !> follows the local header (30 bytes, the name and the extra field).
+    function raw_entry(name, csize) result(b)
+        character(len=*), intent(in) :: name  !! the archive
+        integer(int64), intent(in) :: csize  !! the entry's compressed size
+        integer(int8), allocatable :: b(:)
+        integer(int8) :: hdr(30)
+        integer :: u, skip
+        open(newunit=u, file=name, status='old', access='stream', form='unformatted', action='read')
+        read(u, pos=1) hdr
+        skip = le16(hdr(27:28)) + le16(hdr(29:30))
+        allocate(b(csize))
+        read(u, pos=31 + skip) b
+        close(u)
+    end function raw_entry
+
+    !> Little-endian 16-bit value of two bytes.
+    pure integer function le16(b)
+        integer(int8), intent(in) :: b(2)  !! the bytes
+        le16 = iand(int(b(1)), 255) + 256 * iand(int(b(2)), 255)
+    end function le16
 
     !> Command-line argument i.
     function argument(i) result(a)

@@ -10,6 +10,11 @@ The same operations are timed with Python's zlib and zipfile, and with the
 zip and unzip commands if they are installed. Every time is the best of 3.
 Zstandard archives (levels 1 to 19) are compared with Python's zipfile and
 compression.zstd (libzstd); levels 16 to 19 are written only once.
+
+"decompress" times decoding alone, without the CRC: zip-fortran's
+inflate_bytes and zstd_decompress_bytes, and Python's zlib.decompress and
+compression.zstd.decompress, on the same bytes (the raw data of the
+archives example/bench.f90 wrote), held in memory.
 """
 
 import pathlib
@@ -20,6 +25,7 @@ import sys
 import time
 import zipfile
 import zlib
+from compression import zstd
 
 OUT = pathlib.Path("build/tmp/bench")
 LEVELS = (1, 6, 9)
@@ -83,7 +89,25 @@ def python_times(corpus, data):
 
         res[f"{prefix}read_{lev}"] = (best(read), csize, len(data))
         res[f"{prefix}extract_{lev}"] = (best(extract), csize, len(data))
+
+        raw = raw_entry(OUT / f"bench_{prefix}{lev}.zip")
+        if prefix:
+            decompress = lambda: zstd.decompress(raw)
+        else:
+            decompress = lambda: zlib.decompress(raw, -15, len(data))
+        if decompress() != data:
+            sys.exit(f"decompress_{prefix}{lev}: wrong output")
+        res[f"{prefix}decompress_{lev}"] = (best(decompress), len(raw), len(data))
     return res
+
+
+def raw_entry(arc):
+    """The compressed data of the one entry of an archive written by zip-fortran."""
+    with zipfile.ZipFile(arc) as zf:
+        info = zf.infolist()[0]
+    b = arc.read_bytes()
+    start = info.header_offset + 30 + int.from_bytes(b[26:28], "little") + int.from_bytes(b[28:30], "little")
+    return b[start:start + info.compress_size]
 
 
 def infozip_times(corpus, data):
@@ -111,8 +135,8 @@ def fortran_times(corpus):
     res = {}
     for line in r.stdout.splitlines():
         fields = line.split()
-        if len(fields) == 4 and fields[0].split("_")[0] in ("crc32", "write", "read", "extract",
-                                                             "zwrite", "zread", "zextract"):
+        if len(fields) == 4 and fields[0].split("_")[0] in ("crc32", "write", "read", "extract", "decompress",
+                                                             "zwrite", "zread", "zextract", "zdecompress"):
             res[fields[0]] = (float(fields[1]), int(fields[2]), int(fields[3]))
     return res
 
@@ -127,15 +151,15 @@ def main():
     iz = infozip_times(corpus, data)
 
     print(f"corpus: {mb:.1f} MB (text, CSV, Fortran source, random bytes); best of {REPEATS}\n")
-    head = f"{'operation':<11} {'zip-fortran':>16} {'Python zlib':>16}"
+    head = f"{'operation':<13} {'zip-fortran':>16} {'Python zlib':>16}"
     if iz:
         head += f" {'Info-ZIP':>16}"
     print(head + f" {'ratio to zlib':>14}")
     print("-" * len(head + " " * 15))
-    rows = ["crc32"] + [f"{op}_{lev}" for lev in LEVELS for op in ("write", "read", "extract")]
+    rows = ["crc32"] + [f"{op}_{lev}" for lev in LEVELS for op in ("write", "read", "extract", "decompress")]
     for name in rows:
         t, _, _ = ours[name]
-        line = f"{name:<11} {mb / t:>11.0f} MB/s {mb / py[name][0]:>11.0f} MB/s"
+        line = f"{name:<13} {mb / t:>11.0f} MB/s {mb / py[name][0]:>11.0f} MB/s"
         if iz:
             line += f" {mb / iz[name][0]:>11.0f} MB/s" if name in iz else f" {'':>16}"
         line += f" {t / py[name][0]:>13.2f}x"
@@ -147,13 +171,13 @@ def main():
             line += f"   Info-ZIP {iz[f'write_{lev}'][2]:>10}"
         print(line)
 
-    print(f"\nZstandard\n{'operation':<12} {'zip-fortran':>16} {'Python libzstd':>16} {'ratio':>8}")
-    print("-" * 56)
+    print(f"\nZstandard\n{'operation':<15} {'zip-fortran':>16} {'Python libzstd':>16} {'ratio':>8}")
+    print("-" * 59)
     for lev in ZSTD_LEVELS:
-        for op in ("write", "read", "extract"):
+        for op in ("write", "read", "extract", "decompress"):
             name = f"z{op}_{lev}"
             t = ours[name][0]
-            print(f"{name:<12} {mb / t:>11.1f} MB/s {mb / py[name][0]:>11.1f} MB/s {t / py[name][0]:>7.2f}x")
+            print(f"{name:<15} {mb / t:>11.1f} MB/s {mb / py[name][0]:>11.1f} MB/s {t / py[name][0]:>7.2f}x")
     print("\ncompressed size (bytes)")
     for lev in ZSTD_LEVELS:
         print(f"zstd level {lev:>2}: zip-fortran {ours[f'zwrite_{lev}'][2]:>10}   libzstd {py[f'zwrite_{lev}'][2]:>10}")
