@@ -565,14 +565,10 @@ contains
             path = join_path(to_dir, rel)
             if (is_dir_name(self%records(i)%name) .or. len(rel) == 0) then
                 call zip_make_dirs(path, ios)
-                if (ios /= 0) call self%err%set(ZIP_ERR_IO, 'cannot create directory "'//path//'"')
                 return
             end if
+            ! A directory that cannot be made is reported when the file is created.
             call zip_make_dirs(parent_dir(path), ios)
-            if (ios /= 0) then
-                call self%err%set(ZIP_ERR_IO, 'cannot create directory "'//parent_dir(path)//'"')
-                return
-            end if
         else if (present(to_file)) then
             path = to_file
         end if

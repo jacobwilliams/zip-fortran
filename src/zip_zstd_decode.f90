@@ -22,7 +22,7 @@
 !> BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates).
 module zip_zstd_decode
     use zip_kinds, only: int8, int16, int32, int64
-    use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED
+    use zip_errors, only: zip_error, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, ZIP_ERR_CRC
     use zip_stream, only: byte_source, byte_sink
     use zip_xxhash64, only: xxh64_state
     use zip_fse, only: fse_dtable, fse_read_ncount, fse_build_dtable, fse_max_log
@@ -123,10 +123,16 @@ contains
     contains
 
         !> Record a decoding error (only the first one is kept).
-        subroutine fail(message)
+        subroutine fail(message, code)
             character(len=*), intent(in) :: message  !! what is wrong with the data
+            integer, intent(in), optional :: code  !! error code (default ZIP_ERR_FORMAT)
             failed = .true.
-            if (err%ok()) call err%set(ZIP_ERR_FORMAT, 'invalid zstd data: '//message)
+            if (.not. err%ok()) return
+            if (present(code)) then
+                call err%set(code, 'zstd data: '//message)
+            else
+                call err%set(ZIP_ERR_FORMAT, 'invalid zstd data: '//message)
+            end if
         end subroutine fail
 
         ! --------------------------------------------------------------
@@ -416,7 +422,7 @@ contains
                     return
                 end if
                 if (le(in_pos, 4) /= iand(xxh%digest(), int(z'FFFFFFFF', int64))) then
-                    call fail('content checksum mismatch')
+                    call fail('content checksum mismatch', ZIP_ERR_CRC)
                     return
                 end if
                 in_pos = in_pos + 4

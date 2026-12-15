@@ -12,7 +12,7 @@ module zip_errors
     integer, parameter, public :: ZIP_ERR_NOT_ZIP     = 2  !! no end-of-central-directory record found
     integer, parameter, public :: ZIP_ERR_FORMAT      = 3  !! malformed or inconsistent archive structure
     integer, parameter, public :: ZIP_ERR_UNSUPPORTED = 4  !! valid ZIP using a feature this library lacks
-    integer, parameter, public :: ZIP_ERR_CRC         = 5  !! data does not match its CRC-32
+    integer, parameter, public :: ZIP_ERR_CRC         = 5  !! data does not match its checksum (CRC-32, or a zstd frame's XXH64)
     integer, parameter, public :: ZIP_ERR_NOT_FOUND   = 6  !! no entry with that name or index
     integer, parameter, public :: ZIP_ERR_ARGUMENT    = 7  !! invalid argument, or archive in the wrong state
     integer, parameter, public :: ZIP_ERR_LIMIT       = 8  !! a safety limit was exceeded

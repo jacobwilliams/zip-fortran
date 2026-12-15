@@ -5,7 +5,7 @@
 module test_zstd
     use testdrive, only: new_unittest, unittest_type, error_type, check, test_failed
     use zip_kinds, only: int8, int32, int64
-    use zip_errors, only: zip_error, ZIP_OK, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, ZIP_ERR_ARGUMENT
+    use zip_errors, only: zip_error, ZIP_OK, ZIP_ERR_FORMAT, ZIP_ERR_UNSUPPORTED, ZIP_ERR_ARGUMENT, ZIP_ERR_CRC
     use zip_bytes, only: to_int8, string_to_bytes
     use zip_stream, only: memory_source, memory_sink
     use zip_xxhash64, only: xxh64, xxh64_state
@@ -304,7 +304,7 @@ contains
         character(len=*), parameter :: names(6) = [character(len=22) :: 'zstd_bad_checksum.zst', &
             'zstd_truncated.zst', 'zstd_bad_magic.zst', 'zstd_reserved_bit.zst', 'zstd_dictionary.zst', &
             'zstd_huge_window.zst']
-        integer, parameter :: codes(6) = [ZIP_ERR_FORMAT, ZIP_ERR_FORMAT, ZIP_ERR_FORMAT, ZIP_ERR_FORMAT, &
+        integer, parameter :: codes(6) = [ZIP_ERR_CRC, ZIP_ERR_FORMAT, ZIP_ERR_FORMAT, ZIP_ERR_FORMAT, &
                                           ZIP_ERR_UNSUPPORTED, ZIP_ERR_UNSUPPORTED]
         integer(int8), allocatable :: out(:)
         type(zip_error) :: err
