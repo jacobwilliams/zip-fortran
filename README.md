@@ -223,3 +223,7 @@ Building with link-time optimization lets the compiler inline small helper funct
 BSD-3-Clause. See [LICENSE](LICENSE).
 
 The Zstandard code (`src/zip_zstd_*.f90`, `src/zip_fse.f90`, `src/zip_xxhash64.f90`) is ported from the [Zstandard reference implementation](https://github.com/facebook/zstd), Copyright (c) Meta Platforms, Inc. and affiliates, under its BSD license: see [LICENSE-zstd](LICENSE-zstd).
+
+## Other projects
+
+* [fortzip](https://github.com/lazy-fortran/fortzip) -- DEFLATE, zlib and gzip with CRC-32 and Adler-32 in Fortran
