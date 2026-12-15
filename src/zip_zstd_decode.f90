@@ -954,11 +954,14 @@ contains
         integer(int64), intent(inout) :: rep(3)  !! repeat offsets
         character(len=:), allocatable, intent(out) :: msg  !! allocated on error
         integer :: i, k, b, avail, lls, ofs, mls, ll, ml, ofc, nb, lpos, d, dd, first, s
-        integer(int64) :: v, ofv, off
+        integer(int64) :: v, ofv, off, r1, r2, r3
         integer(int8) :: b8(8), b16(16)
         logical :: over
 
         over = .false.
+        r1 = rep(1)
+        r2 = rep(2)
+        r3 = rep(3)
         lls = read_bits(inbuf, p0, bitpos, ll_t%table_log, over)
         ofs = read_bits(inbuf, p0, bitpos, of_t%table_log, over)
         mls = read_bits(inbuf, p0, bitpos, ml_t%table_log, over)
@@ -1017,32 +1020,32 @@ contains
             ! Repeat offsets (RFC 8878, 3.1.2.5).
             if (ofv > 3) then
                 off = ofv - 3
-                rep(3) = rep(2)
-                rep(2) = rep(1)
-                rep(1) = off
+                r3 = r2
+                r2 = r1
+                r1 = off
             else
                 if (ll == 0) ofv = ofv + 1
                 select case (int(ofv))
                 case (1)
-                    off = rep(1)
+                    off = r1
                 case (2)
-                    off = rep(2)
-                    rep(2) = rep(1)
-                    rep(1) = off
+                    off = r2
+                    r2 = r1
+                    r1 = off
                 case (3)
-                    off = rep(3)
-                    rep(3) = rep(2)
-                    rep(2) = rep(1)
-                    rep(1) = off
+                    off = r3
+                    r3 = r2
+                    r2 = r1
+                    r1 = off
                 case default
-                    off = rep(1) - 1
+                    off = r1 - 1
                     if (off == 0) then
                         msg = 'repeat offset of zero'
                         return
                     end if
-                    rep(3) = rep(2)
-                    rep(2) = rep(1)
-                    rep(1) = off
+                    r3 = r2
+                    r2 = r1
+                    r1 = off
                 end select
             end if
 
@@ -1055,7 +1058,11 @@ contains
                 msg = 'block output larger than the maximum block size'
                 return
             end if
-            do k = 0, ll - 1, 16
+            ! 16 bytes at once, almost always all of them (lits and out
+            ! have room past their ends).
+            b16 = lits(lpos + 1:lpos + 16)
+            out(op:op + 15) = b16
+            do k = 16, ll - 1, 16
                 b16 = lits(lpos + 1 + k:lpos + 16 + k)
                 out(op + k:op + k + 15) = b16
             end do
@@ -1095,6 +1102,7 @@ contains
             end if
             op = op + ml
         end do
+        rep = [r1, r2, r3]
         if (bitpos /= 0) then
             msg = 'sequence bit stream not fully used'
             return
