@@ -162,7 +162,7 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 * Deflate decompression is 12–19% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.84 MB vs zlib's 20.16 MB; level 6: 18.20 vs 18.34 MB; level 9: 18.17 vs 18.26 MB). zlib's CRC-32 uses hardware instructions, about 2.5× faster than ours, which is portable Fortran: the Chorba method (shifts and XORs of 64-bit words, about 13 GB/s) for pieces of 512 bytes or more, and slicing-by-16 table lookups for shorter ones.
 * Zstandard compression runs at 61–78% of libzstd's speed at levels 1–12 and 59–68% at levels 16–19. Levels 13 and 14 are faster than libzstd and level 15 about as fast, but their output is 1.6–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 6.5% smaller. Decompression runs at about 70% of libzstd's speed (57–80% across levels), 1.4 to 2.3 times as fast as our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
 * Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
-* Compared with [fortzip](https://github.com/lazy-fortran/fortzip), another ZIP and deflate library in Fortran, in the same benchmark run (`example/fortzip_bench`, gfortran `-O3` for both). fortzip works on arrays in memory, so its times for writing include reading the file and writing the archive, as zip-fortran's do. "Decompress" is fortzip's `inflate_raw` on the same bytes as above:
+* Compared with [fortzip](https://github.com/lazy-fortran/fortzip), another ZIP and deflate library in Fortran, in the same benchmark run (`example/fortzip_bench`, gfortran `-O3` for both). fortzip works on arrays in memory, so its times for writing include reading the file and writing the archive, as zip-fortran's do. "Decompress" is fortzip's `inflate_raw` on the same bytes as the others.
 
 ### Deflate:
 
@@ -207,7 +207,7 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 
 ### Fortzip:
 
-| operation           | zip-fortran | fortzip |
+| operation           | zip-fortran | [fortzip](https://github.com/lazy-fortran/fortzip) |
 |---------------------|------------:|--------:|
 | write, level 1      |  162 MB/s ✅ |  64 MB/s |
 | write, level 6      |   58 MB/s ✅ |  21 MB/s |
