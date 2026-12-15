@@ -123,7 +123,9 @@ module zip_archives
     type, extends(byte_sink) :: entry_sink
         integer :: target = to_nowhere          !! to_nowhere (test only), to_disk or to_memory
         integer :: unit = 0                     !! file unit when target is to_disk
-        type(memory_sink) :: mem                !! buffer when target is to_memory
+        !> Buffer when target is to_memory. The explicit initializer lets
+        !> `entry_sink(target=...)` omit it (ifx rejects that otherwise).
+        type(memory_sink) :: mem = memory_sink()
         integer(int64) :: expected = 0          !! declared uncompressed size
         integer(int64) :: total = 0             !! bytes received so far
         integer(int64) :: crc = 0               !! CRC-32 of the bytes received so far
