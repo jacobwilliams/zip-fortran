@@ -1,5 +1,10 @@
 # zip-fortran
 
+[![Language](https://img.shields.io/badge/-Fortran-734f96?logo=fortran&logoColor=white)](https://github.com/topics/fortran)
+[![Docs](https://img.shields.io/badge/docs-API%20reference-blue.svg)](https://jacobwilliams.github.io/zip-fortran/)
+[![CI](https://github.com/jacobwilliams/zip-fortran/actions/workflows/ci.yml/badge.svg)](https://github.com/jacobwilliams/zip-fortran/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/jacobwilliams/zip-fortran/branch/master/graph/badge.svg)](https://codecov.io/gh/jacobwilliams/zip-fortran)
+
 Read, write and modify ZIP archives in pure modern Fortran.
 
 - Lists, tests and extracts entries to a file, a directory, a string or a byte array.
