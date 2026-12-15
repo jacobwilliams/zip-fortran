@@ -13,7 +13,7 @@ module zip_fortran
     implicit none
     private
 
-    character(len=*), parameter, public :: zip_fortran_version = '0.7.0'
+    character(len=*), parameter, public :: zip_fortran_version = '0.8.0'
 
     ! types
     public :: zip_archive, zip_entry, zip_datetime, zip_error
