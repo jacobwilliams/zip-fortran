@@ -1,5 +1,6 @@
 !> DEFLATE tables and Huffman helpers shared by the encoder and decoder.
 module zip_huffman
+    use zip_kinds, only: int64
     implicit none
     private
 
@@ -86,56 +87,113 @@ contains
 
     !> Code lengths of a Huffman code for `freq`, limited to `max_len` bits.
     !>
-    !> Builds an optimal code (two-queue method). If it is too deep, the
-    !> frequencies are halved (keeping used symbols at least 1) and the code
-    !> rebuilt, which converges to a balanced code. Symbols with frequency 0
-    !> get length 0; a single used symbol gets length 1.
+    !> Builds an optimal code (two-queue method). If it is too deep, codes
+    !> longer than `max_len` are cut to `max_len`, and the code is made
+    !> complete again by moving the deepest shorter leaves one level down,
+    !> one at a time (as zlib's gen_bitlen); the longest codes then go to
+    !> the rarest symbols. The result is always a complete code. Symbols
+    !> with frequency 0 get length 0; a single used symbol gets length 1.
     subroutine huffman_lengths(freq, max_len, lengths)
         integer, intent(in) :: freq(0:)  !! symbol frequencies
         integer, intent(in) :: max_len  !! longest allowed code (15, or 7 for the code-length code)
         integer, intent(out) :: lengths(0:)  !! resulting code lengths, same size as freq
-        integer :: f(0:size(freq) - 1)
-        f = freq
-        do
-            call plain_huffman(f, lengths)
-            if (maxval(lengths) <= max_len) exit
-            where (f > 0) f = max(1, f / 2)
-        end do
-    end subroutine huffman_lengths
-
-    !> Unrestricted optimal Huffman code lengths (two-queue algorithm).
-    subroutine plain_huffman(freq, lengths)
-        integer, intent(in) :: freq(0:)  !! symbol frequencies
-        integer, intent(out) :: lengths(0:)  !! code lengths
-        integer :: sym(size(freq)), weight(2 * size(freq)), parent(2 * size(freq)), depth(2 * size(freq))
-        integer :: n, i, j, k, leaf, inner, next_node, a, b, t
-
+        integer :: sym(size(freq)), depth(2 * size(freq))
+        integer :: bl_count(0:2 * size(freq))
+        integer :: n, i, l, k, excess
+        call plain_huffman(freq, sym, depth, n)
         lengths = 0
-        n = 0
-        do i = 0, size(freq) - 1
-            if (freq(i) > 0) then
-                n = n + 1
-                sym(n) = i
-            end if
-        end do
         if (n == 0) return
         if (n == 1) then
             lengths(sym(1)) = 1
             return
         end if
-        ! Insertion sort of the used symbols by frequency (n <= 288).
-        do i = 2, n
-            t = sym(i)
-            j = i - 1
-            do while (j >= 1)
-                if (freq(sym(j)) <= freq(t)) exit
-                sym(j + 1) = sym(j)
-                j = j - 1
+        if (maxval(depth(1:n)) <= max_len) then
+            do i = 1, n
+                lengths(sym(i)) = depth(i)
             end do
-            sym(j + 1) = t
+            return
+        end if
+        ! Count the codes of each length, cutting those that are too long,
+        ! and measure how far over a complete code that goes (in units of
+        ! 2**-max_len).
+        bl_count = 0
+        excess = -shiftl(1, max_len)
+        do i = 1, n
+            l = min(depth(i), max_len)
+            bl_count(l) = bl_count(l) + 1
+            excess = excess + shiftl(1, max_len - l)
+        end do
+        ! Each step turns a leaf above max_len into a node with two leaves
+        ! one level down (itself and a cut leaf), which removes one unit.
+        do k = 1, excess
+            l = max_len - 1
+            do while (bl_count(l) == 0)
+                l = l - 1
+            end do
+            bl_count(l) = bl_count(l) - 1
+            bl_count(l + 1) = bl_count(l + 1) + 2
+            bl_count(max_len) = bl_count(max_len) - 1
+        end do
+        ! sym is in ascending order of frequency: the rarest get the longest codes.
+        i = 1
+        do l = max_len, 1, -1
+            do k = 1, bl_count(l)
+                lengths(sym(i)) = l
+                i = i + 1
+            end do
+        end do
+    end subroutine huffman_lengths
+
+    !> Unrestricted optimal Huffman code (two-queue algorithm): the `n` used
+    !> symbols in ascending order of frequency (ties by symbol), and the
+    !> depth of each in the tree.
+    subroutine plain_huffman(freq, sym, depth, n)
+        integer, intent(in) :: freq(0:)  !! symbol frequencies
+        integer, intent(out) :: sym(:)  !! sym(1:n): the used symbols, rarest first
+        integer, intent(out) :: depth(:)  !! depth(1:n): their code lengths (depth(n+1:2n-1): inner nodes)
+        integer, intent(out) :: n  !! number of used symbols
+        integer :: weight(2 * size(freq)), parent(2 * size(freq))
+        integer(int64) :: key(size(freq)), tmp(size(freq)), kmax
+        integer :: i, k, leaf, inner, next_node, a, b, shift, bucket(0:255), c
+
+        n = 0
+        do i = 0, size(freq) - 1
+            if (freq(i) > 0) then
+                n = n + 1
+                ! Frequency, then symbol: the order of a stable sort by frequency.
+                key(n) = shiftl(int(freq(i), int64), 9) + i
+            end if
+        end do
+        if (n <= 1) then
+            if (n == 1) sym(1) = int(iand(key(1), 511_int64))
+            depth(1:n) = 1
+            return
+        end if
+        ! Radix sort of the keys, a byte at a time, as far as the largest needs.
+        kmax = maxval(key(1:n))
+        shift = 0
+        do while (shiftr(kmax, shift) > 0)
+            bucket = 0
+            do i = 1, n
+                c = int(iand(shiftr(key(i), shift), 255_int64))
+                bucket(c) = bucket(c) + 1
+            end do
+            k = 0
+            do c = 0, 255
+                k = k + bucket(c)
+                bucket(c) = k - bucket(c)
+            end do
+            do i = 1, n
+                c = int(iand(shiftr(key(i), shift), 255_int64))
+                bucket(c) = bucket(c) + 1
+                tmp(bucket(c)) = key(i)
+            end do
+            key(1:n) = tmp(1:n)
+            shift = shift + 8
         end do
         do i = 1, n
-            weight(i) = freq(sym(i))
+            sym(i) = int(iand(key(i), 511_int64))
+            weight(i) = int(shiftr(key(i), 9))
         end do
         ! Leaves are 1..n (ascending); internal nodes n+1.. are created in
         ! ascending weight order, so each queue's front is its minimum.
@@ -153,9 +211,6 @@ contains
         depth(2 * n - 1) = 0
         do i = 2 * n - 2, 1, -1
             depth(i) = depth(parent(i)) + 1
-        end do
-        do i = 1, n
-            lengths(sym(i)) = depth(i)
         end do
 
     contains

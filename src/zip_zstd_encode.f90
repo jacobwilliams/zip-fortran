@@ -937,32 +937,67 @@ contains
     end subroutine close_bits
 
     !> One Huffman stream: the literals, last one first, appended to
-    !> out(n+1:) (HUF_compress1X).
+    !> out(n+1:) (HUF_compress1X). Codes are at most 11 bits, so five fit
+    !> beside the up to 7 bits left after a flush. The container is kept
+    !> in local variables, and codes need no mask: each fits its length.
     pure subroutine huf_encode(code, nbits, lits, out, n)
-        integer, intent(in) :: code(0:255)  !! code value per symbol
+        integer, intent(in) :: code(0:255)  !! code value per symbol (less than 2**nbits)
         integer, intent(in) :: nbits(0:255)  !! code length per symbol (at most 11)
         integer(int8), intent(in), contiguous :: lits(:)  !! the literals
-        integer(int8), intent(inout), contiguous :: out(:)  !! the output
+        integer(int8), intent(inout), contiguous :: out(:)  !! the output (8 bytes of room past the stream)
         integer, intent(inout) :: n  !! bytes in out
         type(bit_writer) :: w
-        integer :: k, s
+        integer(int64) :: acc
+        integer :: k, s1, s2, s3, s4, s5, cnt, nb
+        integer(int8) :: b8(8)
         k = size(lits)
+        if (little_endian) then
+            acc = 0
+            cnt = 0
+            do while (k >= 5)
+                s1 = iand(int(lits(k)), 255)
+                s2 = iand(int(lits(k - 1)), 255)
+                s3 = iand(int(lits(k - 2)), 255)
+                s4 = iand(int(lits(k - 3)), 255)
+                s5 = iand(int(lits(k - 4)), 255)
+                acc = ior(acc, shiftl(int(code(s1), int64), cnt))
+                cnt = cnt + nbits(s1)
+                acc = ior(acc, shiftl(int(code(s2), int64), cnt))
+                cnt = cnt + nbits(s2)
+                acc = ior(acc, shiftl(int(code(s3), int64), cnt))
+                cnt = cnt + nbits(s3)
+                acc = ior(acc, shiftl(int(code(s4), int64), cnt))
+                cnt = cnt + nbits(s4)
+                acc = ior(acc, shiftl(int(code(s5), int64), cnt))
+                cnt = cnt + nbits(s5)
+                ! Store all 8 bytes; only the whole ones count.
+                b8 = transfer(acc, b8)
+                out(n + 1:n + 8) = b8
+                nb = shiftr(cnt, 3)
+                n = n + nb
+                acc = shiftr(acc, 8 * nb)
+                cnt = iand(cnt, 7)
+                k = k - 5
+            end do
+            w%acc = acc
+            w%cnt = cnt
+        end if
         ! Four codes (44 bits) fit between flushes.
         do while (k >= 4)
-            s = iand(int(lits(k)), 255)
-            call put_bits(w, code(s), nbits(s))
-            s = iand(int(lits(k - 1)), 255)
-            call put_bits(w, code(s), nbits(s))
-            s = iand(int(lits(k - 2)), 255)
-            call put_bits(w, code(s), nbits(s))
-            s = iand(int(lits(k - 3)), 255)
-            call put_bits(w, code(s), nbits(s))
+            s1 = iand(int(lits(k)), 255)
+            call put_bits(w, code(s1), nbits(s1))
+            s1 = iand(int(lits(k - 1)), 255)
+            call put_bits(w, code(s1), nbits(s1))
+            s1 = iand(int(lits(k - 2)), 255)
+            call put_bits(w, code(s1), nbits(s1))
+            s1 = iand(int(lits(k - 3)), 255)
+            call put_bits(w, code(s1), nbits(s1))
             call flush_bits(w, out, n)
             k = k - 4
         end do
         do while (k >= 1)
-            s = iand(int(lits(k)), 255)
-            call put_bits(w, code(s), nbits(s))
+            s1 = iand(int(lits(k)), 255)
+            call put_bits(w, code(s1), nbits(s1))
             k = k - 1
         end do
         call close_bits(w, out, n)
