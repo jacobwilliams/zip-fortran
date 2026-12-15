@@ -157,9 +157,14 @@ Install it with `fpm install --profile release`, or run it with `pixi run run --
 
 ## Performance
 
-These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, the best of two runs of it, each the best of 3 (writing at Zstandard levels 16–19: one each). MB/s are of uncompressed data. zlib 1.3.2 and libzstd 1.6.0 are used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html), [`zlib`](https://docs.python.org/3/library/zlib.html) and [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html) modules (Python 3.15, from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
+* These numbers come from `pixi run -e py bench`: a 40 MB mixed corpus (text, CSV, source code, random bytes) on an Apple M-series Mac with gfortran 16 `-O3`, the best of two runs of it, each the best of 3 (writing at Zstandard levels 16–19: one each). MB/s are of uncompressed data. zlib 1.3.2 and libzstd 1.6.0 are used through Python's [`zipfile`](https://docs.python.org/3/library/zipfile.html), [`zlib`](https://docs.python.org/3/library/zlib.html) and [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html) modules (Python 3.15, from the pixi `py` environment). Info-ZIP is the `zip` 3.0 and `unzip` 6.00 that ship with macOS.
+* "Decompress" is decoding the compressed data of the benchmark archive's entry, held in memory, into a new array, without the CRC: zip-fortran's `inflate_bytes` and `zstd_decompress_bytes`, and Python's `zlib.decompress` and `compression.zstd.decompress`, all on the same bytes. Reading an archive adds the CRC (above) and the file reads. Info-ZIP's `unzip` always checks the CRC, so it has no numbers there. ✅ marks the best result in each comparison (none when the numbers shown are equal); for sizes, smaller is better.
+* Deflate decompression is 12–19% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.84 MB vs zlib's 20.16 MB; level 6: 18.20 vs 18.34 MB; level 9: 18.17 vs 18.26 MB). zlib's CRC-32 uses hardware instructions, about 2.5× faster than ours, which is portable Fortran: the Chorba method (shifts and XORs of 64-bit words, about 13 GB/s) for pieces of 512 bytes or more, and slicing-by-16 table lookups for shorter ones.
+* Zstandard compression runs at 61–78% of libzstd's speed at levels 1–12 and 59–68% at levels 16–19. Levels 13 and 14 are faster than libzstd and level 15 about as fast, but their output is 1.6–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 6.5% smaller. Decompression runs at about 70% of libzstd's speed (57–80% across levels), 1.4 to 2.3 times as fast as our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
+* Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
+* Compared with [fortzip](https://github.com/lazy-fortran/fortzip), another ZIP and deflate library in Fortran, in the same benchmark run (`example/fortzip_bench`, gfortran `-O3` for both). fortzip works on arrays in memory, so its times for writing include reading the file and writing the archive, as zip-fortran's do. "Decompress" is fortzip's `inflate_raw` on the same bytes as above:
 
-Deflate:
+### Deflate:
 
 | operation           | zip-fortran | [zlib](https://zlib.net) (Python) | [Info-ZIP](https://infozip.sourceforge.net) |
 |---------------------|------------:|----------------------------------:|--------------------------------------------:|
@@ -170,7 +175,7 @@ Deflate:
 | decompress, level 6 |  861 MB/s ✅ |                          752 MB/s |                                           – |
 | decompress, level 9 |  854 MB/s ✅ |                          761 MB/s |                                           – |
 
-Zstandard:
+### Zstandard:
 
 | level | write, zip-fortran | write, [libzstd](https://github.com/facebook/zstd) | decompress, zip-fortran | decompress, libzstd | size, zip-fortran | size, libzstd |
 |------:|-------------------:|---------------------------------------------------:|------------------------:|--------------------:|------------------:|--------------:|
@@ -194,19 +199,26 @@ Zstandard:
 |    18 |           3.7 MB/s |                                         6.3 MB/s ✅ |               1305 MB/s |         2184 MB/s ✅ |          15.54 MB |    15.53 MB ✅ |
 |    19 |           2.9 MB/s |                                         4.5 MB/s ✅ |               1330 MB/s |         2140 MB/s ✅ |          15.52 MB |      15.52 MB |
 
-CRC-32 (computed when writing and checked when reading every entry):
+### CRC-32 (computed when writing and checked when reading every entry):
 
 | operation | zip-fortran | [zlib](https://zlib.net) (Python) |
 |-----------|------------:|----------------------------------:|
 | CRC-32    |  12776 MB/s |                      31751 MB/s ✅ |
 
-"Decompress" is decoding the compressed data of the benchmark archive's entry, held in memory, into a new array, without the CRC: zip-fortran's `inflate_bytes` and `zstd_decompress_bytes`, and Python's `zlib.decompress` and `compression.zstd.decompress`, all on the same bytes. Reading an archive adds the CRC (above) and the file reads. Info-ZIP's `unzip` always checks the CRC, so it has no numbers there. ✅ marks the best result in each comparison (none when the numbers shown are equal); for sizes, smaller is better.
+### Fortzip:
 
-Deflate decompression is 12–19% faster than Python's zlib at every level. Compression is as fast as zlib at level 1 and about 1.6× faster at levels 6 and 9, and its output is 0.5–1.6% smaller (level 1: 19.84 MB vs zlib's 20.16 MB; level 6: 18.20 vs 18.34 MB; level 9: 18.17 vs 18.26 MB). zlib's CRC-32 uses hardware instructions, about 2.5× faster than ours, which is portable Fortran: the Chorba method (shifts and XORs of 64-bit words, about 13 GB/s) for pieces of 512 bytes or more, and slicing-by-16 table lookups for shorter ones.
-
-Zstandard compression runs at 61–78% of libzstd's speed at levels 1–12 and 59–68% at levels 16–19. Levels 13 and 14 are faster than libzstd and level 15 about as fast, but their output is 1.6–1.8% larger, because their `btlazy2` strategy searches hash chains instead of the reference's binary tree. At every other level the output is within 0.2% of libzstd's size, and at level 1 it is 6.5% smaller. Decompression runs at about 70% of libzstd's speed (57–80% across levels), 1.4 to 2.3 times as fast as our inflate. Levels 5–12 use the reference's row match finder, which compares 16 to 64 one-byte tags per search: libzstd does this with SIMD instructions, zip-fortran four at a time in ordinary integer arithmetic. libzstd also prefetches memory, which standard Fortran cannot do.
-
-Building with link-time optimization lets the compiler inline small helper functions across modules. With gfortran (`fpm build --profile release --flag "-flto"`), this makes Zstandard levels 16–19 compress about 15–25% faster on some data (only a few percent on the benchmark corpus, where the search is limited by memory). It makes little difference elsewhere. The numbers above are without it.
+| operation           | zip-fortran | fortzip |
+|---------------------|------------:|--------:|
+| write, level 1      |  162 MB/s ✅ |  64 MB/s |
+| write, level 6      |   58 MB/s ✅ |  21 MB/s |
+| write, level 9      |   33 MB/s ✅ |  11 MB/s |
+| decompress, level 1 |  759 MB/s ✅ | 410 MB/s |
+| decompress, level 6 |  820 MB/s ✅ | 473 MB/s |
+| decompress, level 9 |  803 MB/s ✅ | 479 MB/s |
+| size, level 1       |    19.84 MB | 19.59 MB ✅ |
+| size, level 6       |  18.20 MB ✅ | 18.38 MB |
+| size, level 9       |  18.17 MB ✅ | 18.28 MB |
+| CRC-32              | 13328 MB/s ✅ | 612 MB/s |
 
 ## Limitations
 

@@ -9,12 +9,15 @@ at levels 1, 6 and 9, testing it (inflate + CRC) and extracting it to a file.
 The same operations are timed with Python's zlib and zipfile, and with the
 zip and unzip commands if they are installed. Every time is the best of 3.
 Zstandard archives (levels 1 to 19) are compared with Python's zipfile and
-compression.zstd (libzstd); levels 16 to 19 are written only once.
+compression.zstd (libzstd); levels 16 to 19 are written only once. The
+deflate operations are also timed with fortzip (https://github.com/lazy-fortran/fortzip),
+another Fortran library, by example/fortzip_bench (a project of its own,
+which fpm fetches fortzip for).
 
 "decompress" times decoding alone, without the CRC: zip-fortran's
 inflate_bytes and zstd_decompress_bytes, and Python's zlib.decompress and
-compression.zstd.decompress, on the same bytes (the raw data of the
-archives example/bench.f90 wrote), held in memory.
+compression.zstd.decompress, and fortzip's inflate_raw, on the same bytes
+(the raw data of the archives example/bench.f90 wrote), held in memory.
 """
 
 import pathlib
@@ -128,10 +131,17 @@ def infozip_times(corpus, data):
     return res
 
 
-def fortran_times(corpus):
+def fortran_times(corpus, fortzip=False):
+    """zip-fortran's times from example/bench.f90, or (fortzip=True) fortzip's
+    from example/fortzip_bench, which reads the archives the first one wrote."""
     fpm = shutil.which("fpm") or sys.exit("fpm not found")
-    r = subprocess.run([fpm, "run", "--profile", "release", "--example", "bench", "--",
-                        OUT.as_posix(), corpus.as_posix()], check=True, capture_output=True, text=True)
+    args = [OUT.resolve().as_posix(), corpus.resolve().as_posix()]
+    if fortzip:
+        r = subprocess.run([fpm, "run", "--profile", "release", "--", *args], cwd="example/fortzip_bench",
+                           check=True, capture_output=True, text=True)
+    else:
+        r = subprocess.run([fpm, "run", "--profile", "release", "--example", "bench", "--", *args],
+                           check=True, capture_output=True, text=True)
     res = {}
     for line in r.stdout.splitlines():
         fields = line.split()
@@ -147,6 +157,7 @@ def main():
     data = make_corpus(corpus)
     mb = len(data) / 1e6
     ours = fortran_times(corpus)
+    fz = fortran_times(corpus, fortzip=True)
     py = python_times(corpus, data)
     iz = infozip_times(corpus, data)
 
@@ -181,6 +192,14 @@ def main():
     print("\ncompressed size (bytes)")
     for lev in ZSTD_LEVELS:
         print(f"zstd level {lev:>2}: zip-fortran {ours[f'zwrite_{lev}'][2]:>10}   libzstd {py[f'zwrite_{lev}'][2]:>10}")
+    print(f"\nfortzip (deflate)\n{'operation':<13} {'zip-fortran':>16} {'fortzip':>16} {'ratio':>8}")
+    print("-" * 57)
+    for name in rows:
+        t = ours[name][0]
+        print(f"{name:<13} {mb / t:>11.0f} MB/s {mb / fz[name][0]:>11.0f} MB/s {t / fz[name][0]:>7.2f}x")
+    print("\ncompressed size (bytes)")
+    for lev in LEVELS:
+        print(f"level {lev}: zip-fortran {ours[f'write_{lev}'][2]:>10}   fortzip {fz[f'write_{lev}'][2]:>10}")
     print("\nMB/s are of uncompressed data. 'ratio to zlib' is zip-fortran's time over Python's (lower is better).")
     print("Python's archive sizes include headers; zip-fortran's is the entry's compressed size.")
 
