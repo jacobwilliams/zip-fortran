@@ -152,9 +152,9 @@ contains
         !> Append one byte to the output buffer.
         subroutine out_byte(b)
             integer, intent(in) :: b  !! value 0..255
+            if (out_n == out_size) call flush_out()    ! put_bits can leave it full
             out_n = out_n + 1
             outbuf(out_n) = to_int8(int(b, int32))
-            if (out_n == out_size) call flush_out()
         end subroutine out_byte
 
         !> Send the output buffer to the sink.
