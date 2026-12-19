@@ -26,6 +26,7 @@ contains
             new_unittest('round-trip-random', test_random), &
             new_unittest('round-trip-window-sizes', test_window_sizes), &
             new_unittest('round-trip-buffer-sizes', test_buffer_sizes), &
+            new_unittest('round-trip-buffer-full-stored', test_buffer_full_stored), &
             new_unittest('round-trip-large', test_large), &
             new_unittest('compresses', test_compresses), &
             new_unittest('bad-level', test_bad_level) ]
@@ -82,10 +83,11 @@ contains
 
     !> Compress `data` at `level`, decompress it, and check it is unchanged.
     !> Returns the compressed size (or -1 after a failure).
-    integer(int64) function round_trip(data, level, error) result(csize)
+    integer(int64) function round_trip(data, level, error, stream) result(csize)
         integer(int8), intent(in) :: data(:)  !! original data
         integer, intent(in) :: level  !! compression level
         type(error_type), allocatable, intent(inout) :: error  !! set if the round trip fails
+        integer(int8), allocatable, intent(out), optional :: stream(:)  !! receives the compressed stream
         type(memory_source) :: src, csrc
         type(memory_sink) :: comp, out
         type(zip_error) :: err
@@ -100,6 +102,7 @@ contains
             call test_failed(error, trim(what)//': deflate: '//err%message); return
         end if
         csrc%data = comp%bytes()
+        if (present(stream)) stream = csrc%data
         call inflate(csrc, out, err)
         if (.not. err%ok()) then
             call test_failed(error, trim(what)//': inflate: '//err%message); return
@@ -240,6 +243,34 @@ contains
         end do
         call check(error, all(seen), 'no stream of the sizes to test: change the data')
     end subroutine test_buffer_sizes
+
+    !> A stored block that starts with the output buffer (64 KiB) exactly
+    !> full. Its header went past the end of the buffer, and the rest of the
+    !> block was then copied from the wrong place: a corrupt stream, with no
+    !> error reported.
+    subroutine test_buffer_full_stored(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer, parameter :: out_size = 65536
+        integer(int8), allocatable :: r(:), b(:), stream(:)
+        integer :: n, p
+        integer(int64) :: c
+        logical :: seen
+        ! n bytes of 64 values (compressed), then random bytes (the last block
+        ! is stored): where that block starts depends on n.
+        r = random_bytes(98304, 12)
+        seen = .false.
+        do n = 71400, 71500
+            b = r
+            b(1:n) = iand(b(1:n), 63_int8)
+            c = round_trip(b, 1, error, stream); if (allocated(error)) return
+            ! The block's length and its complement follow the full buffer, after
+            ! the bits (at most 4 bytes) that were not yet in it.
+            do p = out_size, out_size + 4
+                if (all(stream(p + 3:p + 4) == not(stream(p + 1:p + 2)))) seen = .true.
+            end do
+        end do
+        call check(error, seen, 'no stored block starts at a full buffer: change the data')
+    end subroutine test_buffer_full_stored
 
     !> A megabyte mixing text, runs and random data (many blocks and window slides).
     subroutine test_large(error)
