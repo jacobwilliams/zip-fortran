@@ -501,7 +501,12 @@ contains
         do while (a + n + 8 <= limit)
             x = ieor(read64(win, a + n), read64(win, b + n))
             if (x /= 0) then
-                count_match = n + shiftr(merge(trailz(x), leadz(x), little_endian), 3)
+                ! (An if and a division: nvfortran 26.9 compiles neither merge nor shiftr here.)
+                if (little_endian) then
+                    count_match = n + int(trailz(x)) / 8
+                else
+                    count_match = n + int(leadz(x)) / 8
+                end if
                 return
             end if
             n = n + 8

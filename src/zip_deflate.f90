@@ -152,9 +152,9 @@ contains
         !> Append one byte to the output buffer.
         subroutine out_byte(b)
             integer, intent(in) :: b  !! value 0..255
+            if (out_n == out_size) call flush_out()    ! put_bits can leave it full
             out_n = out_n + 1
             outbuf(out_n) = to_int8(int(b, int32))
-            if (out_n == out_size) call flush_out()
         end subroutine out_byte
 
         !> Send the output buffer to the sink.
@@ -628,7 +628,12 @@ contains
                         l = l + 8
                     end do
                     if (l + 8 <= max_len) then
-                        l = l + shiftr(merge(trailz(x), leadz(x), little_endian), 3)
+                        ! (An if and a division: nvfortran 26.9 compiles neither merge nor shiftr here.)
+                        if (little_endian) then
+                            l = l + int(trailz(x)) / 8
+                        else
+                            l = l + int(leadz(x)) / 8
+                        end if
                     else
                         do while (l < max_len)
                             if (win(cur + l) /= win(s + l)) exit

@@ -25,6 +25,7 @@ contains
             new_unittest('round-trip-text', test_text), &
             new_unittest('round-trip-random', test_random), &
             new_unittest('round-trip-window-sizes', test_window_sizes), &
+            new_unittest('round-trip-buffer-sizes', test_buffer_sizes), &
             new_unittest('round-trip-large', test_large), &
             new_unittest('compresses', test_compresses), &
             new_unittest('bad-level', test_bad_level) ]
@@ -220,6 +221,25 @@ contains
             end do
         end do
     end subroutine test_window_sizes
+
+    !> Streams that end with the output buffer (64 KiB) exactly full before the
+    !> last bits are written: those of 65537 to 65540 bytes.
+    subroutine test_buffer_sizes(error)
+        type(error_type), allocatable, intent(out) :: error  !! set if the test fails
+        integer, parameter :: out_size = 65536
+        integer(int8), allocatable :: b(:)
+        integer :: n
+        integer(int64) :: c
+        logical :: seen(4)  ! stream sizes out_size + 1 to out_size + 4
+        ! 64 values, all as likely: the stream grows by about 6 bits per byte.
+        b = iand(random_bytes(87100, 11), 63_int8)
+        seen = .false.
+        do n = 87000, size(b)
+            c = round_trip(b(1:n), 1, error); if (allocated(error)) return
+            if (c > out_size .and. c <= out_size + 4) seen(c - out_size) = .true.
+        end do
+        call check(error, all(seen), 'no stream of the sizes to test: change the data')
+    end subroutine test_buffer_sizes
 
     !> A megabyte mixing text, runs and random data (many blocks and window slides).
     subroutine test_large(error)
