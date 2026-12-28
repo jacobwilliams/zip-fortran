@@ -12,7 +12,7 @@ module test_zstd
     use zip_fse, only: fse_normalize, fse_optimal_table_log, fse_write_ncount, fse_read_ncount, fse_ncount_bound
     use zip_zstd_encode, only: zstd_compress
     use zip_zstd_decode, only: zstd_decompress
-    use fixture_data, only: fixture, big_data, binary_data, hello_text
+    use fixture_data, only: fixture, big_data, binary_data, hello_text, read_file_bytes
     implicit none
     private
 
@@ -54,18 +54,6 @@ contains
     ! ------------------------------------------------------------------------
     ! helpers
     ! ------------------------------------------------------------------------
-
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: iunit, n
-        open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=iunit, size=n)
-        allocate(b(n))
-        if (n > 0) read(iunit) b
-        close(iunit)
-    end function read_file_bytes
 
     !> Decompress `frames`; return the output and the error.
     subroutine decode(frames, out, err)

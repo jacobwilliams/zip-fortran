@@ -109,6 +109,43 @@ call z%close()                                ! or z%commit() to save and keep g
 
 Unchanged entries are copied as they are, without being recompressed. `call z%close(discard=.true.)` drops all the changes.
 
+### Progress and cancellation
+
+Long operations can report how far they are, and be stopped, for example from a progress bar with a Cancel button. Extend `zip_progress` with an `update` procedure and give an object of that type to the archive:
+
+```fortran
+module my_progress
+    use zip_fortran
+    use iso_fortran_env, only: int64
+    implicit none
+    type, extends(zip_progress) :: percent
+        logical :: stop_now = .false.     ! e.g. set by a Cancel button
+    contains
+        procedure :: update
+    end type percent
+contains
+    subroutine update(self, name, done, total, cancel)
+        class(percent), intent(inout) :: self
+        character(len=*), intent(in) :: name      ! entry being processed
+        integer(int64), intent(in) :: done, total ! bytes of the whole operation
+        logical, intent(inout) :: cancel
+        if (total > 0) print '(a,1x,i0,a)', name, 100 * done / total, '%'
+        cancel = self%stop_now
+    end subroutine update
+end module my_progress
+```
+
+```fortran
+type(percent), target :: p
+
+call z%set_progress(p)          ! stays set across open and close
+call z%extract_all('out', stat=ist)
+if (ist == ZIP_ERR_CANCELLED) print *, 'stopped'
+call z%set_progress()           ! no more reports
+```
+
+`extract`, `extract_all`, `test`, `add_file`, `add_string`, `add_bytes`, and `commit` or `close` when they rewrite an archive report when each entry starts and then about every 64 KiB. `done` and `total` count uncompressed bytes, except when an archive is rewritten, where they count the compressed bytes copied. `done` never decreases, and a successful operation's last report has `done == total`. Setting `cancel` stops the operation with `ZIP_ERR_CANCELLED`, as any failure would: no partial output file, no added entry, and after a cancelled `commit` the archive file is unchanged and the edits are still pending. `update` runs on the thread that called the operation; the archive keeps a pointer to `p`, so `p` needs the `target` attribute.
+
 ### Compressing arrays in memory
 
 The codecs can also be used on their own, without an archive. Each one takes an array and returns a new array:
@@ -129,7 +166,7 @@ The input is read where it is, without a copy. The output is allocated once, at 
 
 ### Errors
 
-Every operation that can fail takes optional `stat` and `errmsg` arguments. `stat` is `ZIP_OK` on success, or one of the `ZIP_ERR_*` codes: `ZIP_ERR_IO`, `ZIP_ERR_NOT_ZIP`, `ZIP_ERR_FORMAT`, `ZIP_ERR_UNSUPPORTED`, `ZIP_ERR_CRC`, `ZIP_ERR_NOT_FOUND`, `ZIP_ERR_ARGUMENT`, `ZIP_ERR_LIMIT` or `ZIP_ERR_UNSAFE_PATH`. `z%last_error()` returns the most recent error.
+Every operation that can fail takes optional `stat` and `errmsg` arguments. `stat` is `ZIP_OK` on success, or one of the `ZIP_ERR_*` codes: `ZIP_ERR_IO`, `ZIP_ERR_NOT_ZIP`, `ZIP_ERR_FORMAT`, `ZIP_ERR_UNSUPPORTED`, `ZIP_ERR_CRC`, `ZIP_ERR_NOT_FOUND`, `ZIP_ERR_ARGUMENT`, `ZIP_ERR_LIMIT`, `ZIP_ERR_UNSAFE_PATH` or `ZIP_ERR_CANCELLED`. `z%last_error()` returns the most recent error.
 
 Archives from untrusted sources can be given limits before extraction:
 

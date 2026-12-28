@@ -9,7 +9,7 @@ module test_fuzz
     use zip_kinds, only: int8, int64
     use zip_fortran
     use zip_os, only: zip_make_dir
-    use fixture_data, only: fixture, scratch
+    use fixture_data, only: fixture, scratch, read_file_bytes, write_file_bytes
     implicit none
     private
 
@@ -27,28 +27,6 @@ contains
             new_unittest('truncation', test_truncation), &
             new_unittest('byte-corruption', test_corruption) ]
     end subroutine collect_fuzz_tests
-
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: iunit, n
-        open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=iunit, size=n)
-        allocate(b(n))
-        if (n > 0) read(iunit) b
-        close(iunit)
-    end function read_file_bytes
-
-    !> Create (or replace) a file containing `b`.
-    subroutine write_file_bytes(path, b)
-        character(len=*), intent(in) :: path  !! file to write
-        integer(int8), intent(in) :: b(:)  !! contents
-        integer :: iunit
-        open(newunit=iunit, file=path, status='replace', access='stream', form='unformatted', action='write')
-        write(iunit) b
-        close(iunit)
-    end subroutine write_file_bytes
 
     !> Do everything a reader can do with an archive. Errors are expected and
     !> ignored; only a crash would fail. Returns the number of entries whose

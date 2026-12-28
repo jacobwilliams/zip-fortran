@@ -17,6 +17,12 @@
 !> and only then replaces the original, so a failure at any point leaves
 !> the original archive as it was.
 !>
+!> Progress: `set_progress` gives the archive an object (extending
+!> `zip_progress`, module zip_monitor) that receives reports from
+!> extracting, testing, adding and committing, and can cancel them; a
+!> cancelled operation fails with `ZIP_ERR_CANCELLED`, leaving the same
+!> state as any other failure.
+!>
 !> Every public procedure takes optional `stat` and `errmsg` arguments. The
 !> most recent error is also kept in the archive (see `last_error`), so a
 !> caller that omits `stat` can still find out what went wrong. The library
@@ -51,8 +57,18 @@ module zip_archives
                           zip64_local_extra_size, zip64_version
     use zip_path, only: safe_entry_path, join_path, parent_dir
     use zip_os, only: zip_make_dirs, zip_replace_file, zip_rename_file, zip_delete_file, zip_file_exists
+    use zip_monitor, only: zip_progress
     implicit none
     private
+
+    !> Where one operation reports its progress, and how far it is.
+    type :: progress_state
+        class(zip_progress), pointer :: to => null()   !! the caller's progress object (none: no reports)
+        character(len=:), allocatable :: name           !! entry being processed
+        integer(int64) :: base = 0                      !! bytes of the entries before the current one
+        integer(int64) :: total = 0                     !! bytes the operation processes in all
+        integer(int64) :: reported = 0                  !! largest `done` reported (it never decreases)
+    end type progress_state
 
     !> Public description of one archive entry.
     type, public :: zip_entry
@@ -90,6 +106,8 @@ module zip_archives
         integer, allocatable :: hash_slots(:)      !! open addressing; 0 = empty, else record index
         integer(int64) :: max_entry_size = huge(0_int64)
         integer(int64) :: max_total_size = huge(0_int64)
+        class(zip_progress), pointer :: progress => null()  !! set_progress: receives reports (kept across open/close)
+        type(progress_state) :: prog                         !! the operation in progress
         type(zip_error) :: err
     contains
         procedure :: open => za_open
@@ -101,6 +119,7 @@ module zip_archives
         procedure :: has_entry => za_has_entry
         procedure :: get_comment => za_get_comment
         procedure :: set_limits => za_set_limits
+        procedure :: set_progress => za_set_progress
         procedure, private :: za_extract_name
         procedure, private :: za_extract_index
         generic :: extract => za_extract_name, za_extract_index
@@ -129,6 +148,7 @@ module zip_archives
         integer(int64) :: expected = 0          !! declared uncompressed size
         integer(int64) :: total = 0             !! bytes received so far
         integer(int64) :: crc = 0               !! CRC-32 of the bytes received so far
+        type(progress_state) :: prog = progress_state()  !! reports after each piece
     contains
         procedure :: put => entry_sink_put
     end type entry_sink
@@ -138,6 +158,7 @@ module zip_archives
         class(byte_source), allocatable :: inner    !! where the data comes from
         integer(int64) :: total = 0                 !! bytes read so far
         integer(int64) :: crc = 0                   !! CRC-32 of the bytes read so far
+        type(progress_state) :: prog = progress_state()  !! reports after each piece
     contains
         procedure :: read => counting_source_read
     end type counting_source
@@ -304,6 +325,29 @@ contains
         if (present(max_entry_size)) self%max_entry_size = max_entry_size
         if (present(max_total_size)) self%max_total_size = max_total_size
     end subroutine za_set_limits
+
+    !> Report the progress of long operations to `progress`, which can also
+    !> cancel them (see zip_monitor); without an argument, stop reporting.
+    !>
+    !> Reports come from `extract`, `extract_all`, `test`, `add_file`,
+    !> `add_string`, `add_bytes`, and `commit` or `close` when they rewrite
+    !> an archive (mode 'a'). A cancelled operation fails with
+    !> `ZIP_ERR_CANCELLED` and leaves things as any failure does: no partial
+    !> output file, no added entry, the original archive unchanged with the
+    !> edits still pending.
+    !>
+    !> The archive keeps a pointer: `progress` must have the TARGET attribute
+    !> and exist as long as it is set. Like the limits, it stays set across
+    !> open and close.
+    subroutine za_set_progress(self, progress)
+        class(zip_archive), intent(inout) :: self  !! the archive
+        class(zip_progress), intent(inout), target, optional :: progress  !! receives the reports (omit to stop)
+        if (present(progress)) then
+            self%progress => progress
+        else
+            nullify(self%progress)
+        end if
+    end subroutine za_set_progress
 
     ! ------------------------------------------------------------------------
     ! inspection
@@ -475,6 +519,7 @@ contains
                 end if
             end do
             allocate(done(self%n_records), source=.false.)
+            call begin_progress(self, total)
             do i = 1, self%n_records
                 if (.not. self%err%ok()) exit
                 call extract_one(self, i, to_dir=dir)
@@ -503,8 +548,10 @@ contains
         if (.not. readable(self)) then
             continue
         else
+            call begin_progress(self, sum(self%records(1:self%n_records)%usize))
             do i = 1, self%n_records
-                call prepare_entry(self, i, data_offset)
+                call start_entry(self, i)
+                if (self%err%ok()) call prepare_entry(self, i, data_offset)
                 if (self%err%ok()) then
                     sink = entry_sink(target=to_nowhere)
                     call stream_entry(self, i, data_offset, sink)
@@ -531,6 +578,7 @@ contains
         if (rm) then
             if (.not. modifiable(self)) return
         end if
+        call begin_progress(self, self%records(i)%usize)
         call extract_one(self, i, to_file, to_dir, to_string, to_bytes)
         if (rm .and. self%err%ok()) then
             allocate(drop(self%n_records), source=.false.)
@@ -558,6 +606,8 @@ contains
             call self%err%set(ZIP_ERR_ARGUMENT, 'give exactly one of to_file, to_dir, to_string, to_bytes')
             return
         end if
+        call start_entry(self, i)
+        if (.not. self%err%ok()) return
 
         if (present(to_dir)) then
             call safe_entry_path(self%records(i)%name, rel, self%err)
@@ -718,6 +768,7 @@ contains
             sink%expected = r%usize
             sink%total = 0
             sink%crc = 0
+            sink%prog = self%prog
             select case (r%method)
             case (zip_method_stored)
                 allocate(chunk(zip_chunk_size))
@@ -732,6 +783,8 @@ contains
             case (zip_method_zstd)
                 call zstd_decompress(src, sink, self%err)
             end select
+            self%prog = sink%prog
+            self%prog%base = self%prog%base + r%usize
             if (.not. self%err%ok()) then
                 self%err%message = self%err%message//' (in "'//r%name//'")'
                 return
@@ -765,6 +818,7 @@ contains
         case (to_memory)
             call self%mem%put(data, err)
         end select
+        call report(self%prog, self%total, err)
     end subroutine entry_sink_put
 
     ! ------------------------------------------------------------------------
@@ -983,6 +1037,11 @@ contains
             return
         end select
 
+        call begin_progress(self, known_size)
+        self%prog%name = name
+        call report(self%prog, 0_int64, self%err)
+        if (.not. self%err%ok()) return
+        src%prog = self%prog
         call open_staging(self)
         if (.not. self%err%ok()) return
         call new_record(self, name, mtime, rec)
@@ -1307,6 +1366,7 @@ contains
         if (n > 0) then
             self%crc = crc32_update(self%crc, buf(1:n))
             self%total = self%total + n
+            call report(self%prog, self%total, err)
         end if
     end subroutine counting_source_read
 
@@ -1517,8 +1577,14 @@ contains
                 exit
             end if
         end do
-        if (self%err%ok()) recs = self%records(1:self%n_records)
+        if (self%err%ok()) then
+            recs = self%records(1:self%n_records)
+            call begin_progress(self, sum(recs%csize))
+        end if
         do i = 1, self%n_records
+            if (.not. self%err%ok()) exit
+            self%prog%name = recs(i)%name
+            call report(self%prog, 0_int64, self%err)
             if (.not. self%err%ok()) exit
             associate (r => recs(i))
                 if (r%staged) then
@@ -1548,7 +1614,9 @@ contains
                     call read_at(src_unit, src_size, data_offset + done, buf(1:k), self%err)
                     if (self%err%ok()) write(u, iostat=ios, iomsg=iomsg) buf(1:k)
                     done = done + k
+                    if (ios == 0) call report(self%prog, done, self%err)
                 end do
+                self%prog%base = self%prog%base + r%csize
                 pos = pos + r%csize
             end associate
             if (ios /= 0) call self%err%set(ZIP_ERR_IO, 'cannot write "'//out_name//'": '//trim(iomsg))
@@ -1590,6 +1658,36 @@ contains
     ! ------------------------------------------------------------------------
     ! helpers
     ! ------------------------------------------------------------------------
+
+    !> Start reporting a new operation of `total` bytes.
+    subroutine begin_progress(self, total)
+        class(zip_archive), intent(inout) :: self  !! the archive
+        integer(int64), intent(in) :: total  !! bytes the operation processes in all
+        self%prog = progress_state(to=self%progress, name='', total=total)
+    end subroutine begin_progress
+
+    !> Report the start of entry i (extraction and testing).
+    subroutine start_entry(self, i)
+        class(zip_archive), intent(inout) :: self  !! the archive; its error is set if the operation is cancelled
+        integer, intent(in) :: i  !! valid 1-based entry number
+        self%prog%name = self%records(i)%name
+        call report(self%prog, 0_int64, self%err)
+    end subroutine start_entry
+
+    !> Tell the progress object (if any) that `done` bytes of the current
+    !> entry are done, and fail with ZIP_ERR_CANCELLED if it says to stop.
+    !> Nothing is reported once the operation has failed.
+    subroutine report(prog, done, err)
+        type(progress_state), intent(inout) :: prog  !! the operation
+        integer(int64), intent(in) :: done  !! bytes of the current entry processed so far
+        type(zip_error), intent(inout) :: err  !! set to ZIP_ERR_CANCELLED on cancellation
+        logical :: cancel
+        if (.not. associated(prog%to) .or. .not. err%ok()) return
+        prog%reported = max(prog%reported, prog%base + done)
+        cancel = .false.
+        call prog%to%update(prog%name, prog%reported, prog%total, cancel)
+        if (cancel) call err%set(ZIP_ERR_CANCELLED, 'stopped by the progress object')
+    end subroutine report
 
     !> True if the archive is open for reading; otherwise sets the error.
     logical function readable(self)

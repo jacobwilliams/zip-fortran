@@ -61,18 +61,6 @@ contains
         if (same_bytes) same_bytes = all(a == b)
     end function same_bytes
 
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: iunit, n
-        open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=iunit, size=n)
-        allocate(b(n))
-        if (n > 0) read(iunit) b
-        close(iunit)
-    end function read_file_bytes
-
     ! --- tests -----------------------------------------------------------------
 
     !> Names, sizes, flags, times and comments of stored.zip.
@@ -256,11 +244,11 @@ contains
         call z%remove('a.txt', stat=ist)
         call check(error, ist, ZIP_ERR_ARGUMENT, 'remove when closed'); if (allocated(error)) return
         ! Every code has a name.
-        do ist = ZIP_OK, ZIP_ERR_UNSAFE_PATH + 1
+        do ist = ZIP_OK, ZIP_ERR_CANCELLED + 1
             msg = zip_error_name(ist)
             call check(error, len(msg) > 0, 'error name'); if (allocated(error)) return
         end do
-        call check(error, zip_error_name(ZIP_ERR_UNSAFE_PATH + 1), 'unknown error'); if (allocated(error)) return
+        call check(error, zip_error_name(ZIP_ERR_CANCELLED + 1), 'unknown error'); if (allocated(error)) return
         call z%open(fixture('does-not-exist.zip'), stat=ist, errmsg=msg)
         call check(error, ist, ZIP_ERR_IO, 'missing file'); if (allocated(error)) return
         call check(error, .not. z%is_open(), 'not open after failure'); if (allocated(error)) return

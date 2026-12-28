@@ -14,6 +14,7 @@ program tester
     use test_write, only: collect_write_tests
     use test_modify, only: collect_modify_tests
     use test_fuzz, only: collect_fuzz_tests
+    use test_progress, only: collect_progress_tests
     implicit none
 
     type(testsuite_type), allocatable :: testsuites(:)
@@ -32,6 +33,7 @@ program tester
         new_testsuite('extract', collect_extract_tests), &
         new_testsuite('write', collect_write_tests), &
         new_testsuite('modify', collect_modify_tests), &
+        new_testsuite('progress', collect_progress_tests), &
         new_testsuite('fuzz', collect_fuzz_tests) ]
 
     do i = 1, size(testsuites)

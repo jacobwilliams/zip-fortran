@@ -555,18 +555,6 @@ contains
         call z%close()
     end subroutine test_replace_existing
 
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: u, n
-        open(newunit=u, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=u, size=n)
-        allocate(b(n))
-        if (n > 0) read(u) b
-        close(u)
-    end function read_file_bytes
-
     !> Number of times the 4-byte signature `sig` occurs in `b`.
     pure integer function count_sig(b, sig)
         integer(int8), intent(in) :: b(:)  !! bytes to search
