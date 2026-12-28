@@ -8,7 +8,7 @@ module test_codecs
     use zip_stream, only: array_source, memory_source, memory_sink
     use zip_zstd_decode, only: zstd_decompress
     use zip_fortran, only: zstd_compress_bytes, zstd_decompress_bytes, deflate_bytes, inflate_bytes
-    use fixture_data, only: fixture, big_data
+    use fixture_data, only: fixture, big_data, read_file_bytes
     implicit none
     private
 
@@ -31,18 +31,6 @@ contains
     end subroutine collect_codecs_tests
 
     ! --- helpers ---------------------------------------------------------------
-
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: u, n
-        open(newunit=u, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=u, size=n)
-        allocate(b(n))
-        if (n > 0) read(u) b
-        close(u)
-    end function read_file_bytes
 
     !> Test data of n bytes: 0 is compressible (repeating text-like), 1 is
     !> pseudo-random, 2 is half of each.

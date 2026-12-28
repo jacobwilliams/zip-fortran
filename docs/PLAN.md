@@ -25,6 +25,18 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 - Preserving Unix permissions or extended attributes
 - Adding a whole directory recursively. Standard Fortran cannot list a directory's contents, so this is a candidate for v2 using C-library calls.
 
+## Other archive formats
+
+Only ZIP is read and written as an archive: `zip_archive%open` reports anything else as `ZIP_ERR_NOT_ZIP`. Where other formats stand, and what each would take:
+
+| Format | State | What it would take |
+|---|---|---|
+| `.zst` | Supported in memory | A `.zst` file is a sequence of Zstandard frames. `zstd_compress_bytes` writes one standard frame (content size, optional XXH64), and `zstd_decompress_bytes` reads any number of frames, skips skippable frames and checks checksums; the output works with the `zstd` tool and libzstd. Missing: file-to-file helpers, and `.zst` in `zipf`. |
+| `.gz` | Not supported; the cheapest to add | A gzip file ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) is a 10-byte header, raw deflate, then CRC-32 and the size modulo 2³². `deflate_bytes`, `inflate_bytes` and `crc32_update` do the work, so a writer is about 30 lines (`gzip_compress_bytes`). A reader (`gzip_decompress_bytes`) must also skip the optional header fields (FEXTRA, FNAME, FCOMMENT, FHCRC) and read several concatenated members. Test against Python's `gzip`. fortzip has the same routines. |
+| `.tar` | Not supported | Not compression: a 512-byte header before each file's data, padded to 512 bytes. Writing is simple; reading must handle ustar, GNU long names and pax headers. Adding a directory needs a directory listing, which standard Fortran cannot do (as for `add_file`, see Non-goals). `.tar.gz` and `.tar.zst` would combine it with gzip or Zstandard. |
+| `.7z` | Not supported; a large job | Its own container, LZMA/LZMA2 (usually with BCJ filters for executables), often AES encryption. No licensing problem (LZMA is public domain), but about as much work as the Zstandard port. |
+| `.rar` | Not supported; extraction only, if ever | A proprietary format (RARLAB), unrelated to ZIP. RARLAB publishes the UnRAR source under a freeware license that allows using it "in any software to handle RAR archives", but not to build a RAR-compatible archiver or to re-create the RAR compression algorithm. A port of it would therefore be extraction-only and must carry that license paragraph. Open tools (7-Zip, libarchive, RustyRAR through the `unrar` crate, which bundles RARLAB's C++ source) extract RAR this way; creating RAR needs RARLAB's own `rar`/`Rar.exe`. A large job: RAR 2.9, 3.x and 5.x use different methods, plus filters and encryption. |
+
 ## Current state
 
 - The pixi env (`pixi.toml`, `pixi.lock`) provides gfortran and fpm for linux-64, osx-64, osx-arm64 and win-64.
@@ -32,6 +44,7 @@ development environment and toolchain come from [pixi](https://pixi.sh)
 - Archives with stored and deflated entries can be opened, listed, tested, and extracted to a file, a directory (single entries or all of them), a string or a byte array.
 - New archives can be written (mode `'w'`) from files, strings, byte arrays and directory entries, at compression levels 0–9. Python's `zipfile` and Info-ZIP `unzip` read them, and the compressed output is slightly smaller than zlib's at every level.
 - Existing archives can be modified (mode `'a'`): entries can be added, removed, renamed, or extracted and removed, and the changes committed safely.
+- Long operations report their progress to a caller's object and can be cancelled (design decision 8, Phase 8).
 - ZIP64 is read and written: entries and archives over 4 GiB, and more than 65,535 entries. The writer uses it only where needed, unless `open(..., force_zip64=.true.)`.
 - The `zipf` command-line tool lists, tests, extracts, prints, creates, adds to, deletes from and renames in archives. API docs build with FORD (`pixi run -e docs docs`). The README has usage examples, and `pixi run -e py bench` measures speed against zlib, libzstd, Info-ZIP and fortzip.
 - **Zstandard** (ZIP method 93) is read and written, after v0.1.0: a decoder for any frame the reference produces (except dictionaries), and an encoder for levels 1–19 ported from the reference implementation, whose output is within about 1% of libzstd's. `add_file`, `add_string` and `add_bytes` take `method=zip_method_zstd`, and `zipf c|a --zstd -N`. Python 3.14's `zipfile` reads our archives and we read its.
@@ -127,6 +140,28 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 - **Rejected alternative:** appending by overwriting the old central directory in place. A failure part-way would destroy the archive, which breaks the guarantee above. So appending costs one raw copy of the archive, like removing or renaming.
 - **Checked once:** each entry's local header is checked the first time its data is needed, and the data's position is remembered. That is how a renamed entry can still be read, and copied, before commit.
 
+### 8. Progress and cancellation
+Long operations (extracting or testing a large archive, adding a large file, committing a rewrite) give no feedback until they return, and cannot be stopped. A GUI needs both: a progress bar that moves within a large entry, and a Cancel button that works. So does a command-line tool showing progress.
+
+- **An object, not a procedure pointer.** The caller extends the abstract type `zip_progress` (module `zip_monitor`) and gives it an `update` procedure; its own components hold whatever it needs (a widget handle, a flag set by a Cancel button, a log unit). That is the same pattern as `byte_source`/`byte_sink`, and avoids passing context through `class(*)`.
+  ```fortran
+  subroutine update(self, name, done, total, cancel)
+      class(zip_progress), intent(inout) :: self
+      character(len=*), intent(in) :: name     ! entry being processed ('' if none)
+      integer(int64), intent(in) :: done       ! bytes processed so far in this operation
+      integer(int64), intent(in) :: total      ! bytes the whole operation processes
+      logical, intent(inout) :: cancel         ! .false. on entry; .true. stops the operation
+  ```
+- **Set once on the archive:** `call z%set_progress(p)`, and `call z%set_progress()` to stop. Like the limits, it stays set across `open` and `close`, so it also covers the rewrite that `close` does in mode `'a'`. The archive keeps a pointer, so `p` needs the `target` attribute and must outlive its use. A per-call `progress=` argument was the alternative: it would add an argument to eight procedures, and `close` would need it too.
+- **What is reported:**
+  - `extract`, `extract_all`, `test`: uncompressed bytes, out of the sum of the entries' sizes.
+  - `add_file`, `add_string`, `add_bytes`: uncompressed bytes read, out of the input's size.
+  - `commit`, and `close` in mode `'a'`: compressed bytes copied into the new archive, out of their sum.
+  - One report when each entry starts (with its name), then one per piece of data, about every 64 KiB. `done` never goes backwards, also when an entry that compression did not shrink is read a second time to be stored, and a successful operation's last report has `done == total`.
+  - Not reported: `open` (it reads only the central directory), `add_dir`, the end of writing in mode `'w'` (the central directory), and the in-memory `*_bytes` routines (no archive).
+- **Cancelling:** setting `cancel` stops the operation with the new error code `ZIP_ERR_CANCELLED`, through the same paths as any other failure, so the guarantees hold: no partial output file, an added entry is left out (the archive stays usable), a cancelled commit leaves the original unchanged with the edits still pending, and `extract_all` keeps the files written before (with `remove=.true.`, only those entries are removed). After cancelling, `update` is not called again by that operation.
+- **Threads:** `update` runs on the thread that called the operation. A GUI runs the operation in a worker thread and passes reports to the window through its own means (signals in Qt); the Cancel button sets a flag that `update` reads.
+
 ## Module layout
 
 | Module (`src/`) | Responsibility |
@@ -151,6 +186,7 @@ That is the complete list of C calls: `rename` and `mkdir`, both declared in a s
 | `zip_format` | Local header, central directory, end-of-archive and ZIP64 records: parse and serialize |
 | `zip_path` | Name normalization, UTF-8 flag (bit 11) and CP437 names, zip-slip checks |
 | `zip_os` | The only C bindings (`rename`, `mkdir`); file delete, copy, exists and size in Fortran; safe archive replacement; temp file names |
+| `zip_monitor` | The abstract `zip_progress` type that receives progress reports and can cancel (design decision 8) |
 | `zip_archives` | The `zip_archive` and `zip_entry` types: the main API |
 | `zip_fortran` | Public module that re-exports the user-facing API |
 
@@ -192,6 +228,10 @@ call z%extract('dir/a.txt', to_file='out/a.txt', remove=.true., stat=ist)
 call z%extract_all('outdir', remove=.true., stat=ist)   ! empties the archive
 
 call z%test(stat=ist)   ! check every entry's CRC
+
+! progress reports and cancellation (design decision 8); p extends zip_progress
+call z%set_progress(p)   ! p needs the target attribute (done)
+call z%set_progress()    ! stop reporting
 
 ! write / modify
 call z%add_file('local.dat', as='data/local.dat', level=6, stat=ist)
@@ -283,6 +323,7 @@ Options:
     - In both cases the original is unchanged byte for byte, and no temp files are left.
   - **Failed extraction:** the entry stays in the archive.
   - **Python:** archives modified by zip-fortran verify there too (see `interop`).
+- **Progress** (`test/test_progress.f90`): a recorder extending `zip_progress` checks every report (`done` never decreasing nor over `total`, a constant `total`, the last report at `done == total`, the entry names) for `extract`, `extract_all`, `test`, `add_string`, `add_bytes`, `add_file` (deflate and Zstandard, including data stored after compression did not help, and an empty entry), `commit` and `close` in mode `'a'`, and none for `close` in mode `'w'` or after `set_progress()`. Cancelling at the start and part-way: no output or temporary file, nothing reported afterwards, the archive still usable; `extract_all` with `remove=.true.` removes only the entries written; a cancelled add leaves the entry out (deflate and Zstandard); a cancelled `commit` leaves the file unchanged byte for byte with the edits pending, and a cancelled `close` leaves it unchanged too.
 - **OS layer:** mkdir (nested and already existing), replacing an existing archive, delete, copy. These run on all 3 operating systems in CI.
 - **ZIP64:**
   - **Fixtures:** Python's `zipfile`, with its ZIP64 limits patched to zero, writes ZIP64 extra fields, the ZIP64 end record and locator into small archives (`zip64.zip`, and `zip64_prefixed.zip` for the self-extractor offset correction).
@@ -306,6 +347,7 @@ A GitHub Actions matrix (ubuntu-latest, macos-latest, macos-15-intel, windows-la
 | **5** ✅ | Modify: append mode, `remove`, `rename`, extract with `remove=.true.`, safe commit | Modify suite passes, including the simulated-failure test |
 | **6** ✅ | Polish: `zipf` CLI, FORD API docs, README examples, benchmarks, tune hot loops | Documented and benchmarked; tag `v0.1.0` |
 | **7** ✅ | Zstandard (method 93): XXH64, FSE, decoder, encoder levels 1–19 (fast to optimal parsing), block pre-splitting, archive and CLI support | Decodes every libzstd frame in the fixtures; Python's `zipfile` reads our output; sizes within 3% of libzstd (measured: within 0.5%) |
+| **8** ✅ | Progress and cancellation (design decision 8): `zip_monitor` with the abstract `zip_progress`, `set_progress`, reports from extraction, testing, adding and committing, `ZIP_ERR_CANCELLED` | Reports reach `done == total`; cancelling at any point leaves no partial output and a usable archive; the original is unchanged after a cancelled commit |
 
 Phases 2 and 3 are the bulk of the work and the riskiest: they are the
 hand-written compression code. Build them test-first against the RFC 1951 cases and Python output.
@@ -346,6 +388,7 @@ hand-written compression code. Build them test-first against the RFC 1951 cases 
 - [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878): Zstandard compression and the `application/zstd` media type
 - The Zstandard reference implementation, https://github.com/facebook/zstd (`lib/compress`, `lib/decompress`, `lib/common`), and its `doc/zstd_compression_format.md`
 - The XXH64 specification, https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
+- For other formats (not implemented): [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952), the gzip file format; the POSIX `pax` specification, which defines the ustar and pax tar formats
 
 ## Implementation notes
 

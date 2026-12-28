@@ -8,6 +8,7 @@ module fixture_data
 
     public :: fixture, scratch
     public :: hello_text, binary_data, big_data, utf8_name, utf8_text
+    public :: read_file_bytes, write_file_bytes
 
     character(len=*), parameter :: fixture_dir = 'test/fixtures/'
     character(len=*), parameter :: scratch_dir = 'build/tmp/'
@@ -66,5 +67,31 @@ contains
         character(len=:), allocatable :: s
         s = 'unicode'//achar(10)
     end function utf8_text
+
+    !> Whole contents of a file, as bytes (empty if it does not exist).
+    function read_file_bytes(path) result(b)
+        character(len=*), intent(in) :: path  !! file to read
+        integer(int8), allocatable :: b(:)
+        integer :: u, n, ios
+        open(newunit=u, file=path, status='old', access='stream', form='unformatted', action='read', iostat=ios)
+        if (ios /= 0) then
+            allocate(b(0))
+            return
+        end if
+        inquire(unit=u, size=n)
+        allocate(b(n))
+        if (n > 0) read(u) b
+        close(u)
+    end function read_file_bytes
+
+    !> Write `b` to the file at `path`, replacing it.
+    subroutine write_file_bytes(path, b)
+        character(len=*), intent(in) :: path  !! file to write
+        integer(int8), intent(in) :: b(:)  !! contents
+        integer :: u
+        open(newunit=u, file=path, status='replace', access='stream', form='unformatted', action='write')
+        write(u) b
+        close(u)
+    end subroutine write_file_bytes
 
 end module fixture_data

@@ -27,18 +27,6 @@ contains
             new_unittest('total-size-limit', test_total_limit) ]
     end subroutine collect_extract_tests
 
-    !> Whole contents of a file, as bytes.
-    function read_file_bytes(path) result(b)
-        character(len=*), intent(in) :: path  !! file to read
-        integer(int8), allocatable :: b(:)
-        integer :: iunit, n
-        open(newunit=iunit, file=path, status='old', access='stream', form='unformatted', action='read')
-        inquire(unit=iunit, size=n)
-        allocate(b(n))
-        if (n > 0) read(iunit) b
-        close(iunit)
-    end function read_file_bytes
-
     !> True if two byte arrays have the same size and contents.
     logical function same_bytes(a, b)
         integer(int8), intent(in) :: a(:)  !! first array
